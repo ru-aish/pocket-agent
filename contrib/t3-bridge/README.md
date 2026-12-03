@@ -72,9 +72,23 @@ enabled). Use a private trust boundary, bind the local backend to loopback,
 and never forward the upstream OAuth credential to the phone. Don't put
 secrets in project conversations, and keep the supervised thread isolated.
 Only the configured project is exposed; cross-project results are rejected
-before returning data to the phone. Write operations reuse the user task's
+before returning data to the phone. Inherited messages from other threads are
+not returned. Write operations reuse the user task's
 operation ID so T3 can deduplicate requests. After a lost response,
 inspect the thread before trying again; do not invent a new operation ID.
+
+## Read messages and track a task
+
+- Call `t3_context` with `threadId`. If `hasMore` is true, pass
+  `nextPosition` as `afterPosition` even when the page has no local messages.
+- Each message carries its `itemId` and, when available, `runId`. For a
+  truncated message, fetch the rest with `threadId`, `itemId`, and
+  `textOffset` set to the returned `nextTextOffset`. Repeat until the offset
+  is null. Offsets count UTF-16 code units.
+- To check a task queued by `t3_run`, pass its receipt's `runId` and the same
+  `threadId` to `t3_context`. This checks the newest 50 runs in that thread
+  without using the thread-wide status as a substitute. Use the message run IDs
+  to match output to the receipt. Older run statuses may require the T3 UI.
 
 ## Reproduce the isolated test
 
@@ -89,7 +103,8 @@ local certificate, and a T3 protocol fixture that answers a harmless task
 without a live model. It covers discovery, context, queue receipt, duplicate
 suppression, result retrieval, refusal of a cross-project read, refusal of a
 different write thread, no unauthenticated or browser-origin requests, and
-read-only discovery and direct denial of writes. It does not install an APK or contact Fedora.
+read-only discovery, direct denial of writes, paginated text, and per-run
+status. It does not install an APK or contact Fedora.
 
 ### Stronger smoke test with the real T3 server
 
@@ -101,6 +116,6 @@ With the T3 Code v0.1.13 server executable installed, run:
 This uses a throwaway T3 database, isolated Git project, fresh test-only OAuth
 grants, and a locally scripted Pi provider with Codex disabled. It checks
 the actual Pocket Agent remote MCP registry against the actual T3 server,
-submits “Compute 7 + 5”, and requires both the completed run and the answer
-“12” to come back through the bridge. It does not use an Android emulator,
+submits two tasks, tracks both by their receipts, and verifies that both the
+answer “12” and a long result are recovered without truncation. It does not use an Android emulator,
 live model, existing T3 account, or public tunnel. Port 38765 must be free.

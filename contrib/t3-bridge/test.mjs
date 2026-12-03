@@ -32,14 +32,28 @@ test('Pocket Agent real HTTPS registry: list, read, run, read result; authorizat
     const item={threadId:'fixture-thread',title:'Integration smoke test',status:'idle'};
     m.registerTool('t3_thread_list',{inputSchema:{projectId:id,limit:op,includeSubagents:z.boolean().optional()}},
       async(a)=>{seen.add('list');verify(()=>assert.equal(a.projectId,'fixture-project'));return resp({projectId:a.projectId,threads:wrongList?[item,wrongList]:[item]});});
-    m.registerTool('t3_thread_read',{inputSchema:{threadId:id,view:id,afterPosition:op,limit:op,maxCharsPerItem:op,runLimit:op}},
+    m.registerTool('t3_thread_read',{inputSchema:{threadId:id,view:id,afterPosition:op,itemId:id.optional(),textOffset:op,limit:op,maxCharsPerItem:op,runLimit:op}},
       async(a)=>{
         seen.add('read');
         const thread={...item,threadId:a.threadId,projectId:a.threadId==='outside'?'other-project':'fixture-project',
           providerInstanceId:'fixture-provider',runtimeMode:'approval-required',status:received?'completed':'idle',...changedThread};
-        return resp({thread,items:[{position:0,kind:'message',text:'First fixture item.'},
-          {position:1,kind:'message',text:'Fixture context: 7 + 5.'},
-          ...(received?[{position:2,kind:'message',text:'Fixture answer: 12.'}]:[])].filter(x=>a.afterPosition===undefined||x.position>a.afterPosition)});
+        const own={sourceThreadId:a.threadId,visibility:'local'};
+        const rows=[
+          {...own,position:0,itemId:'first',type:'user_message',text:'First fixture item.'},
+          {...own,position:1,itemId:'turn-item:'+('%253A'.repeat(66)),type:'assistant_message',text:'Fixture context: 7 + 5. '+('x'.repeat(1250))+' END'},
+          ...(received?[{...own,position:2,itemId:'answer',runId:'run-1',type:'assistant_message',text:'Fixture answer: 12.'}]:[]),
+          {...own,position:3,itemId:'foreign',type:'user_message',sourceThreadId:'outside',visibility:'inherited',text:'Not local'},
+          {...own,position:4,itemId:'activity',type:'command_execution',text:'Not conversation'},
+        ];
+        const page=rows.filter(x=>a.itemId?x.itemId===a.itemId:x.position>(a.afterPosition??-1)).slice(0,a.limit);
+        const offset=a.textOffset??0;
+        const items=page.map(x=>{
+          const end=offset+a.maxCharsPerItem;
+          return {...x,text:x.text.slice(offset,end),textTruncated:x.text.length>end,nextTextOffset:x.text.length>end?end:null};
+        });
+        const last=page.at(-1)?.position??null;
+        return resp({thread,items,nextPosition:last,hasMore:last!==null&&last<4,
+          recentRuns:received?[{runId:'run-2',status:'queued'},{runId:'run-1',status:'completed'}].slice(0,a.runLimit):[]});
       });
     m.registerTool('t3_thread_send',{inputSchema:{threadId:id,message:id,mode:id,clientRequestId:id}},
       async(a)=>{
@@ -78,6 +92,11 @@ test('Pocket Agent real HTTPS registry: list, read, run, read result; authorizat
       assert.ok(payload.result?.isError||payload.error,JSON.stringify(payload));
     };
     await direct(readUrl,'t3_run',run);
+    for(const args of [{itemId:'foreign',textOffset:0},{itemId:'activity',textOffset:0},
+      {textOffset:1},{itemId:'long',afterPosition:0},{runId:'run-1',itemId:'long'},
+      {itemId:'long',threadId:'outside'},{runId:'run-1',threadId:'outside'}]){
+      await direct(readUrl,'t3_context',{threadId:'fixture-thread',...args});
+    }
     for(const overrides of [{archived:true},{providerInstanceId:'other-provider'},{runtimeMode:'full-access'}]){
       changedThread=overrides;
       await direct(url,'t3_run',run);

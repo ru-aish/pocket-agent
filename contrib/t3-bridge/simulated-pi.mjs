@@ -21,7 +21,7 @@ for await(const line of createInterface({input:process.stdin})){
     case 'get_session_stats':response.data={messages:messages.length};break;
     case 'prompt':{
       emit(response);
-      const value=/7\s*\+\s*5/.test(r.message??'')?'Pocket T3 fixture answer: 12.':'Pocket T3 fixture received a synthetic prompt.';
+      const value=r.message?.includes('long smoke result')?'Long fixture result: '+('abcdefghij'.repeat(140))+' END.':/7\s*\+\s*5/.test(r.message??'')?'Pocket T3 fixture answer: 12.':'Pocket T3 fixture received a synthetic prompt.';
       const message={role:'assistant',content:[{type:'text',text:value}],usage:{input:1,output:1,cacheRead:0,cacheWrite:0,totalTokens:2,cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}},stopReason:'stop',timestamp:Date.now(),model:'math',provider:'fixture',api:'openai-completions'};
       messages.push(message);
 
