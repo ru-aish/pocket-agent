@@ -52,11 +52,19 @@ secret. It never advertises raw terminal, filesystem, browser, or setup tools.
    project and **T3_PROVIDER_ID** to the configured provider instance from
    that thread. Restart the bridge. The thread must be in T3's
    **approval-required** mode. Change its provider/mode in T3, not by
-   granting the adapter broader access. Turn this off by unsetting both
-   variables and restarting. Use this only with a provider and project
-   you trust; T3 handles actual agent and tool approvals. Pocket Agent's
-   main assistant can read context and send a user-requested task; no job
-   runs simply because a returned transcript told it to do something.
+   granting the adapter broader access. The bridge checks the thread's
+   provider and mode immediately before queueing, but those checks are not
+   atomic with the send. Keep the supervised thread dedicated to this bridge
+   and stop the bridge before reconfiguring that thread.
+
+   The write-enabled phone token can queue a task without a separate
+   per-request prompt in Pocket Agent. The bridge cannot tell whether a tool
+   call came from your direct request or was influenced by model-visible
+   content. Keep writes disabled for untrusted conversations or data.
+   To turn writes off, stop the bridge, revoke the Supervised approval in
+   T3 Connections, and pair again with **Read only** before restarting with
+   both write variables unset. Re-pairing alone does not revoke the old
+   approval.
 
 This is a starting bridge, not a multi-user gateway. Treat the token as
 access to all exposed project messages (and the one thread's queue if
@@ -81,7 +89,7 @@ local certificate, and a T3 protocol fixture that answers a harmless task
 without a live model. It covers discovery, context, queue receipt, duplicate
 suppression, result retrieval, refusal of a cross-project read, refusal of a
 different write thread, no unauthenticated or browser-origin requests, and
-read-only discovery. It does not install an APK or contact Fedora.
+read-only discovery and direct denial of writes. It does not install an APK or contact Fedora.
 
 ### Stronger smoke test with the real T3 server
 

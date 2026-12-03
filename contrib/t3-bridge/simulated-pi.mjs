@@ -30,6 +30,7 @@ for await(const line of createInterface({input:process.stdin})){
       emit({type:'message_end',message});emit({type:'turn_end',message,toolResults:[]});
       emit({type:'agent_end',messages});emit({type:'agent_settled'});continue;
     }
+    default: response.success=false;response.error="Unsupported fixture RPC command: "+r.type;
   }
   emit(response);
 }

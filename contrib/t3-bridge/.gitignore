@@ -2,3 +2,5 @@ node_modules/
 private/
 *.token
 *.pem
+*.key
+.env

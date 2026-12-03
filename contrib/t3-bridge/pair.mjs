@@ -12,7 +12,9 @@ export async function enroll(serverUrl, getCode){
   let redirectUrl,info,tokens,verifier,authorizationUrl;
   const safeFetch=(input,init)=> {
     if(new URL(input instanceof Request?input.url:input).origin!==url.origin)throw Error('T3 OAuth endpoint is not on the configured origin.');
-    return fetch(input,{...init,redirect:'error'});
+    const timeout=AbortSignal.timeout(10000);
+    const signal=init?.signal?AbortSignal.any([init.signal,timeout]):timeout;
+    return fetch(input,{...init,signal,redirect:'error'});
   };
   let callbackResolve;
   const codePromise=new Promise(r=>{callbackResolve=r;});
@@ -34,8 +36,8 @@ export async function enroll(serverUrl, getCode){
   let timer;
   try{
     const first=await auth(provider,{serverUrl:url,fetchFn:safeFetch});
+    if(first!=='REDIRECT'||!authorizationUrl||authorizationUrl.origin!==url.origin||authorizationUrl.username||authorizationUrl.password)throw Error('Expected an authorization link on the configured T3 host.');
     if(!getCode&&authorizationUrl)console.log('Open on this computer and approve Read only or Supervised: '+authorizationUrl.href);
-    if(first!=='REDIRECT'||!authorizationUrl||authorizationUrl.origin!==url.origin)throw Error('Expected an authorization link on the configured T3 host.');
     const code=await Promise.race([getCode?getCode(authorizationUrl,state):codePromise,new Promise(r=>{timer=setTimeout(()=>r(null),300000)})]);
     if(!code)throw Error('T3 sign-in was not approved or expired.');
     const second=await auth(provider,{serverUrl:url,authorizationCode:code,fetchFn:safeFetch});
@@ -46,7 +48,7 @@ export async function enroll(serverUrl, getCode){
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
   const [, ,endpoint,file]=process.argv;
   if(!endpoint||!file)throw Error('Usage: node pair.mjs T3_MCP_URL PRIVATE_TOKEN_FILE');
-  const token=await enroll(endpoint); 
+  const token=await enroll(endpoint);
   const tmp=file+'.'+randomBytes(6).toString('hex')+'.tmp';
   try{writeFileSync(tmp,token+'\n',{mode:0o600,flag:'wx'});renameSync(tmp,file);}
   finally{rmSync(tmp,{force:true});}
