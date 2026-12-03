@@ -24,17 +24,17 @@ export function upstreamCaller(url,readToken){
   if(endpoint.username||endpoint.password||endpoint.hash||endpoint.search||
      !(endpoint.protocol==='https:'||(endpoint.protocol==='http:'&&endpoint.hostname==='127.0.0.1')))
     throw Error('Use an HTTPS T3 URL or same-host HTTP loopback.');
-  return async(name,args)=>{
+  return async(name,args,signal)=>{
     const token=readToken();
     if(!tokenPattern.test(token))throw Error('Invalid T3 credential.');
     const transport=new StreamableHTTPClientTransport(endpoint,{
       requestInit:{headers:{Authorization:'Bearer '+token}},
-      fetch:(i,o)=>fetch(i,{...o,redirect:'error'})
+      fetch:(i,o)=>fetch(i,{...o,redirect:'error',signal:signal&&o?.signal?AbortSignal.any([signal,o.signal]):signal??o?.signal})
     });
     const client=new Client({name:'Pocket T3 bridge',version:'0.1.0'});
     try{
-      await client.connect(transport,{timeout:4000});
-      const r=await client.callTool({name,arguments:args},undefined,{timeout:7500});
+      await client.connect(transport,{timeout:4000,signal});
+      const r=await client.callTool({name,arguments:args},undefined,{timeout:7500,signal});
       if(r.isError)throw Error('T3 rejected the tool.');
       const value=r.structuredContent??JSON.parse(r.content?.find(x=>x.type==='text')?.text??'null');
       if(!value||typeof value!=='object'||Array.isArray(value)||value.error||/failure/i.test(value._tag??''))
@@ -48,14 +48,16 @@ function toolkit({call,projectId,writeThreadId,providerId}){
   const m=new McpServer({name:'Scoped Pocket T3 bridge',version:'0.1.0'});
   const read={readOnlyHint:true,destructiveHint:false,openWorldHint:false};
   const summary=t=>({threadId:clip(t.threadId,256),title:clip(t.title,180),status:clip(t.status,60),latestRunId:clip(t.latestRunId,256)});
-  const threadData=async(threadId,p,limit=10)=>{
-    const d=await call('t3_thread_read',{threadId,view:'messages',...(p===undefined?{}:{afterPosition:p}),limit,maxCharsPerItem:1200,runLimit:1});
+  const threadData=async(threadId,p,limit=10,signal)=>{
+    const d=await call('t3_thread_read',{threadId,view:'messages',...(p===undefined?{}:{afterPosition:p}),limit,maxCharsPerItem:1200,runLimit:1},signal);
     if(d.thread?.projectId!==projectId||d.thread.threadId!==threadId)throw Error('Thread unavailable in this configured project.');
     return d;
   };
   m.registerTool('t3_threads',{description:'List recent T3 threads in the configured project.',inputSchema:{cursor},annotations:read},
     async({cursor})=>{
-      const d=await call('t3_thread_list',{projectId,limit:20,includeSubagents:false,...(cursor===undefined?{}:{cursor})});
+      // Leave time for Pocket Agent to receive a response before its 30s timeout.
+      const signal=AbortSignal.timeout(24000);
+      const d=await call('t3_thread_list',{projectId,limit:20,includeSubagents:false,...(cursor===undefined?{}:{cursor})},signal);
       if(d.projectId!==projectId||!Array.isArray(d.threads)||d.threads.length>20||
         d.threads.some(t=>!id.safeParse(t?.threadId).success||
           (Object.hasOwn(t,'projectId')&&t.projectId!==projectId)))throw Error('Unexpected thread list.');
@@ -63,7 +65,7 @@ function toolkit({call,projectId,writeThreadId,providerId}){
       // thread detail, in bounded batches, before exposing any list metadata.
       const unchecked=d.threads.filter(t=>!Object.hasOwn(t,'projectId'));
       for(let i=0;i<unchecked.length;i+=4){
-        await Promise.all(unchecked.slice(i,i+4).map(t=>threadData(t.threadId,undefined,1)));
+        await Promise.all(unchecked.slice(i,i+4).map(t=>threadData(t.threadId,undefined,1,signal)));
       }
       return result({threads:d.threads.map(summary),nextCursor:d.nextCursor??null});
     });
