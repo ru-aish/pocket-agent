@@ -58,6 +58,10 @@ credentials afterward. It does not change the PC's Codex cache. Phone tools and
 all agent scheduling execute locally in the APK. See [AUTH.md](docs/AUTH.md) for
 device sign-in, secure import and the optional legacy development relay.
 
+### Connect to T3 Code (optional)
+
+The [Pocket Agent → T3 bridge](contrib/t3-bridge/README.md) uses the existing Remote MCP settings to list and read T3 threads. It is read-only by default and can optionally queue tasks on one supervised thread. Run it on a private HTTPS connection; no APK changes are required.
+
 ## Scheduled work and personal instructions
 
 Ask the assistant to save a schedule, a future wake-up, or a notification watch.
