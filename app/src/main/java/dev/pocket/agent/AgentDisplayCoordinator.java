@@ -180,10 +180,14 @@ final class AgentDisplayCoordinator implements AutoCloseable {
         screen(owner,true,null).startActivity(source);
     }
 
-    synchronized void launch(String owner,Intent launch,boolean physical,Object generation) throws ControlException {
+    synchronized void launch(String owner,Intent launch,boolean physical,Object generation,java.util.function.BooleanSupplier sessionLive) throws ControlException {
+        if(!sessionLive.getAsBoolean())throw new ControlException(PERMISSION_REQUIRED,"Sharing ended");
         if(physical){startPhysical(owner,launch);return;}
         if(launch.getComponent()==null)throw new ControlException(UNSUPPORTED,"No launcher component visible for this package");
-        int id=display(owner,generation);client().launch(id,launch.getComponent().flattenToString());
+        int id=display(owner,generation);
+        ShizukuDisplayClient active=client();
+        if(!sessionLive.getAsBoolean())throw new ControlException(PERMISSION_REQUIRED,"Sharing ended");
+        active.launch(id,launch.getComponent().flattenToString());
     }
 
     synchronized void openUrl(String owner,String url,boolean physical,Object generation) throws ControlException {

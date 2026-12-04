@@ -288,9 +288,9 @@ final class NativeTools implements AutoCloseable {
             if(name.equals("phone_shell")){String action=args.getString("action");if(action.equals("acquire")||action.equals("release"))return screenLease(Json.obj("action",action),owner);return displays.terminal(args,owner,displayGeneration);}
             if(!spec.getJSONObject("annotations").getBoolean("readOnlyHint")) return operations.execute(args.getString("operation_id"),name,args,()->{
                 if (!sessionLive.getAsBoolean()) return Json.failure("PERMISSION_REQUIRED","Sharing ended");
-                return dispatch(name,args,owner);
+                return dispatch(name,args,owner,sessionLive);
             });
-            return dispatch(name,args,owner);
+            return dispatch(name,args,owner,sessionLive);
         } catch(ControlException e) {return Json.failure(e.code.name(),e.getMessage());}
         catch(SecurityException e) {return Json.failure("PERMISSION_REQUIRED","Android denied access");}
         catch(Exception e) {return Json.failure("RESULT_UNKNOWN","Operation unavailable; inspect current state before repeating");}
@@ -390,7 +390,7 @@ final class NativeTools implements AutoCloseable {
         boolean accessibility=displays.accessibilityConnected();
         return Json.tool(Json.obj("version",BuildConfig.VERSION_NAME,"operation_prefix",operations.prefix(),"operation_nonce_min_length",8,"operation_nonce_max_length",48,"accessibility_connected",accessibility,"notification_listener_connected",PhoneNotifications.connected!=null,"interactive",context.getSystemService(PowerManager.class).isInteractive(),"locked",context.getSystemService(KeyguardManager.class).isKeyguardLocked(),"permissions",permissions,"phone_accounts",accounts,"sms_subscriptions",subscriptions,"media_sessions",media,"call_state",callState,"call_state_note","offhook includes dialing; it is not connection proof","preferred_order",Json.arr("direct_android_api","app_provided_action","semantic_accessibility","screen_gesture"),"physical_display",Json.obj("available",accessibility,"display_id",0,"requires_explicit_target",true,"launch_via_accessibility",true),"shell",Json.obj("tool","phone_shell","backend",displays.backendStatus(),"requires_shizuku",true,"requires_pc",false,"command_allowlist",false,"available_to_all_agents",true),"virtual_displays",displays.capabilities()));
     }
-    private JSONObject dispatch(String name,JSONObject a,String owner) throws Exception {
+    private JSONObject dispatch(String name,JSONObject a,String owner,java.util.function.BooleanSupplier sessionLive) throws Exception {
         switch(name) {
             case "phone_capabilities": return capabilities();
             case "phone_observe": return observation(a,owner);
@@ -421,7 +421,10 @@ final class NativeTools implements AutoCloseable {
                     int key=switch(action.key()==null?"":action.key()) {case "back"->4;case "home"->3;case "recents"->187;default->throw new ControlException(UNSUPPORTED,"Key must be home, back, recents or enter");};
                     displays.key(owner,key,displayGeneration);
                     result=new ControlBackend.Result("dispatched","Display-targeted key accepted; task outcome not yet verified");
-                }else result=target.execute(action);
+                }else {
+                    if(!sessionLive.getAsBoolean()) throw new ControlException(PERMISSION_REQUIRED,"Sharing ended");
+                    result=target.execute(action);
+                }
                 return Json.tool(Json.obj("status",result.status(),"message",result.message(),"display_target",displayTarget(a),"display_id",displays.display(owner,physical(a),displayGeneration)));
             }
             case "phone_apps": {
@@ -431,7 +434,7 @@ final class NativeTools implements AutoCloseable {
             case "phone_open_app": {
                 String pkg=a.getString("package_name");Intent launch=context.getPackageManager().getLaunchIntentForPackage(pkg);
                 if(launch==null||launch.getComponent()==null) throw new ControlException(UNSUPPORTED,"No launcher component visible for this package");
-                boolean physicalTarget=physical(a);displays.launch(owner,launch,physicalTarget,displayGeneration);
+                boolean physicalTarget=physical(a);displays.launch(owner,launch,physicalTarget,displayGeneration,sessionLive);
                 return Json.tool(Json.obj("status","requested","package_name",pkg,"display_target",displayTarget(a),"display_id",displays.display(owner,physicalTarget,displayGeneration),"message",physicalTarget?"Launch requested on the visible physical display; verify with phone_observe using display_target=physical.":"Launch requested on the private virtual display; verify with phone_observe."));
             }
             case "phone_open_url": {
