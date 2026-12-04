@@ -130,7 +130,12 @@ final class AccessibilityProxyBackend implements ControlBackend {
     void release() {try {call("release",new Bundle());} catch(ControlException ignored) {}}
 
     @Override public ControlBackend.Observation observe(boolean includeImage,int maxImageDimension,int maxNodes) throws ControlException {
-        Bundle args=new Bundle();args.putBoolean("includeImage",includeImage);args.putInt("maxImageDimension",maxImageDimension);args.putInt("maxNodes",maxNodes);
+        return observe(includeImage,maxImageDimension,maxNodes,null);
+    }
+    ControlBackend.Observation observe(boolean includeImage,int maxImageDimension,int maxNodes,String approvedPackage) throws ControlException {
+        Bundle args=new Bundle();
+        if(approvedPackage!=null) args.putString("approvedPackage",approvedPackage);
+        args.putBoolean("includeImage",includeImage);args.putInt("maxImageDimension",maxImageDimension);args.putInt("maxNodes",maxNodes);
         JSONObject data=payload(call("observe",args));JSONArray raw=data.optJSONArray("nodes");List<ControlBackend.Node> nodes=new ArrayList<>();
         if(raw!=null)for(int i=0;i<raw.length();i++) {
             JSONObject node=raw.optJSONObject(i);if(node==null)continue;

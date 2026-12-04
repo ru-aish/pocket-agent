@@ -48,6 +48,7 @@ final class NativeTools implements AutoCloseable {
         }
     }
     JSONArray list() {return definitions;}
+    String operationPrefix() {return operations.prefix();}
     synchronized void releaseOwner(String owner) {
         displays.release(owner,displayGeneration);
         acquiredVirtualOwners.remove(owner);
@@ -270,13 +271,25 @@ final class NativeTools implements AutoCloseable {
         }
     }
     JSONObject execute(String name,JSONObject args,String owner) {
+        return execute(name,args,owner,()->true);
+    }
+    JSONObject scopedExecute(String name,JSONObject args,String owner,java.util.function.BooleanSupplier sessionLive) {
+        if (!Set.of("phone_screen","phone_open_app","phone_act").contains(name))
+            return Json.failure("INVALID_ARGUMENT","Not a scoped MCP mutation");
+        return execute(name,args,owner,sessionLive);
+    }
+    private JSONObject execute(String name,JSONObject args,String owner,java.util.function.BooleanSupplier sessionLive) {
+        if (!sessionLive.getAsBoolean()) return Json.failure("PERMISSION_REQUIRED","Sharing ended");
         if (owner==null || owner.trim().isEmpty() || owner.length()>160) return Json.failure("INVALID_ARGUMENT","Valid conversation owner required");
         if (name.equals("phone_batch")) return batch(args,owner);
         if (name.equals("phone_screen")) return screenLease(args,owner);
         try {
             JSONObject spec=definition(name);validate(args,spec.getJSONObject("inputSchema"));
             if(name.equals("phone_shell")){String action=args.getString("action");if(action.equals("acquire")||action.equals("release"))return screenLease(Json.obj("action",action),owner);return displays.terminal(args,owner,displayGeneration);}
-            if(!spec.getJSONObject("annotations").getBoolean("readOnlyHint")) return operations.execute(args.getString("operation_id"),name,args,()->dispatch(name,args,owner));
+            if(!spec.getJSONObject("annotations").getBoolean("readOnlyHint")) return operations.execute(args.getString("operation_id"),name,args,()->{
+                if (!sessionLive.getAsBoolean()) return Json.failure("PERMISSION_REQUIRED","Sharing ended");
+                return dispatch(name,args,owner);
+            });
             return dispatch(name,args,owner);
         } catch(ControlException e) {return Json.failure(e.code.name(),e.getMessage());}
         catch(SecurityException e) {return Json.failure("PERMISSION_REQUIRED","Android denied access");}
@@ -320,7 +333,13 @@ final class NativeTools implements AutoCloseable {
     }
     private JSONObject observation(JSONObject a,String owner) throws Exception {return observation(a,owner,OBSERVATION_TEXT_BUDGET);}
     private JSONObject observation(JSONObject a,String owner,int textBudget) throws Exception {
-        ControlBackend.Observation o=screen(owner,a).observe(a.optBoolean("include_image",false),a.optInt("max_image_dimension",1280),a.optInt("max_nodes",DEFAULT_OBSERVATION_NODES));
+        return observation(a,owner,textBudget,null);
+    }
+    JSONObject scopedObservation(String owner,String approvedPackage,int maxNodes) throws Exception {
+        return observation(Json.obj("display_target","virtual","max_nodes",maxNodes),owner,OBSERVATION_TEXT_BUDGET,approvedPackage);
+    }
+    private JSONObject observation(JSONObject a,String owner,int textBudget,String approvedPackage) throws Exception {
+        ControlBackend.Observation o=screen(owner,a).observe(a.optBoolean("include_image",false),a.optInt("max_image_dimension",1280),a.optInt("max_nodes",DEFAULT_OBSERVATION_NODES),approvedPackage);
         JSONObject bounded=boundedObservationNodes(o.nodes(),textBudget);JSONArray nodes=bounded.getJSONArray("nodes");
         JSONObject data=Json.obj("snapshot_id",o.snapshotId(),"captured_at_ms",o.capturedAtMs(),"package_name",o.packageName(),"window_id",o.windowId(),"display_target",displayTarget(a),"display_id",displays.display(owner,physical(a),displayGeneration),"coordinate_width",o.coordinateWidth(),"coordinate_height",o.coordinateHeight(),"interactive",o.interactive(),"locked",o.locked(),"nodes",nodes,"nodes_truncated",o.nodesTruncated()||bounded.getBoolean("nodes_truncated"),"image_width",o.imageWidth(),"image_height",o.imageHeight());
         JSONObject result=Json.tool(data);byte[] image=o.image();if(image!=null) result.put("images",Json.arr(Json.obj("data",Base64.encodeToString(image,Base64.NO_WRAP),"mimeType",o.imageMime())));

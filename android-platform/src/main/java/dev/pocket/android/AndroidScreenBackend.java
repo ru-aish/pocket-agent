@@ -130,6 +130,12 @@ public final class AndroidScreenBackend implements ControlBackend {
     }
 
     @Override public synchronized Observation observe(boolean image, int maxDimension, int maxNodes) throws ControlException {
+        return observe(image,maxDimension,maxNodes,null);
+    }
+
+    public synchronized Observation observe(boolean image, int maxDimension, int maxNodes, String approvedPackage) throws ControlException {
+        if (approvedPackage != null && (displayId <= 0 || image))
+            throw new ControlException(UNSUPPORTED, "Scoped observation must be text-only on a virtual display");
         long[] capturedUptime = {0};
         if (maxDimension < 256 || maxDimension > 2048 || maxNodes < 0 || maxNodes > 500) {
             throw new ControlException(INVALID_ARGUMENT, "Image dimension 256..2048; nodes 0..500");
@@ -144,7 +150,9 @@ public final class AndroidScreenBackend implements ControlBackend {
             if (root != null) {
                 try {
                     pkg = String.valueOf(root.getPackageName()); window = root.getWindowId();
-                    if (maxNodes > 0) dump(root, nodes, maxNodes, 0, truncated);
+                    if (approvedPackage != null && !approvedPackage.equals(pkg))
+                        throw new ControlException(NOT_READY, "Approved app is not visible");
+                    if (maxNodes > 0) dump(root, nodes, maxNodes, 0, truncated, approvedPackage);
                 } finally { root.recycle(); }
             }
             return new Observation(UUID.randomUUID().toString(), System.currentTimeMillis(), pkg, window,
@@ -171,12 +179,13 @@ public final class AndroidScreenBackend implements ControlBackend {
 
     private static String text(CharSequence value) { return value == null ? "" : value.toString(); }
     private static String clipped(String text) { return text.length() <= 1000 ? text : text.substring(0,1000); }
-    private static void dump(AccessibilityNodeInfo node, List<Node> nodes, int limit, int depth, boolean[] truncated) {
+    private static void dump(AccessibilityNodeInfo node, List<Node> nodes, int limit, int depth, boolean[] truncated, String approvedPackage) {
         if (nodes.size() >= limit || depth > 30) { truncated[0] = true; return; }
         if(android.os.Build.VERSION.SDK_INT<33 && !node.refresh()) {truncated[0]=true;return;}
+        if (approvedPackage != null && !approvedPackage.equals(text(node.getPackageName()))) return;
         if (node.isVisibleToUser()) {
             Rect b = new Rect(); node.getBoundsInScreen(b);
-            boolean password = node.isPassword();
+            boolean password = node.isPassword() || (approvedPackage != null && node.isEditable());
             nodes.add(new Node(nodes.size(), text(node.getViewIdResourceName()),
                 password ? "[password]" : clipped(text(node.getText())),
                 password ? "" : clipped(text(node.getContentDescription())), text(node.getClassName()),
@@ -185,7 +194,7 @@ public final class AndroidScreenBackend implements ControlBackend {
         }
         for (int i=0;i<node.getChildCount();i++) {
             AccessibilityNodeInfo child = node.getChild(i);
-            if (child != null) try { dump(child,nodes,limit,depth+1,truncated); } finally { child.recycle(); }
+            if (child != null) try { dump(child,nodes,limit,depth+1,truncated,approvedPackage); } finally { child.recycle(); }
             if (nodes.size() >= limit) { if (i + 1 < node.getChildCount()) truncated[0] = true; break; }
         }
     }

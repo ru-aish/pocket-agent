@@ -111,7 +111,7 @@ public final class AccessibilityBridgeProvider extends ContentProvider {
             }
             AndroidScreenBackend backend=backend(service,extras.getInt("displayId",-1));
             if("observe".equals(method))
-                return observation(backend.observe(extras.getBoolean("includeImage"),extras.getInt("maxImageDimension"),extras.getInt("maxNodes")));
+                return observation(backend.observe(extras.getBoolean("includeImage"),extras.getInt("maxImageDimension"),extras.getInt("maxNodes"),extras.getString("approvedPackage")));
             if("noteInteraction".equals(method)) {backend.noteInteraction(extras.getLong("eventTime"));return new Bundle();}
             if("validate".equals(method)) {backend.validateAction(action(extras));return new Bundle();}
             if("prepareKeyboardText".equals(method)) {backend.prepareKeyboardText(action(extras));return new Bundle();}

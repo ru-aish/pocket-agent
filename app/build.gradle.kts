@@ -81,7 +81,7 @@ dependencies {
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.21.0")
     implementation("dev.rikka.shizuku:api:13.1.5")
     implementation("dev.rikka.shizuku:provider:13.1.5")
-    add("developmentImplementation", "org.nanohttpd:nanohttpd:2.3.1")
+    implementation("org.nanohttpd:nanohttpd:2.3.1")
     add("developmentImplementation", "com.ngrok:ngrok-java:1.1.1")
     add("ngrokNativeClasses", "com.ngrok:ngrok-java-native:1.1.1")
     add("ngrokAndroidArm64", "com.ngrok:ngrok-java-native:1.1.1:linux-android-aarch_64")
