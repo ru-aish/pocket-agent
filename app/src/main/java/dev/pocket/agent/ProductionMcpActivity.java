@@ -12,6 +12,9 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.PersistableBundle;
 import android.view.WindowManager;
+import android.view.View;
+import android.text.InputType;
+import android.widget.EditText;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -22,10 +25,16 @@ import java.util.LinkedHashMap;
 public final class ProductionMcpActivity extends Activity {
     private TextView status;
     private Button startButton;
+    private Button wirelessButton;
+    private Button tokenButton;
     private final Runnable refresh = new Runnable() {
         @Override public void run() {
             status.setText(ProductionMcpService.status());
-            startButton.setEnabled(!ProductionMcpService.isSharing());
+            boolean inactive = !ProductionMcpService.isSharing();
+            startButton.setEnabled(inactive);
+            boolean wireless = inactive && ProductionMcpService.supportsWireless(ProductionMcpActivity.this);
+            wirelessButton.setEnabled(wireless);
+            tokenButton.setEnabled(wireless);
             status.postDelayed(this, 1000);
         }
     };
@@ -43,11 +52,21 @@ public final class ProductionMcpActivity extends Activity {
         title.setTextSize(24);
         panel.addView(title);
         TextView blurb = new TextView(this);
-        blurb.setText("Choose one app to share on a separate virtual display for up to 15 minutes. The client can read text and tap or scroll inside that app. Use only a trusted computer. No chat history, shell, physical-screen access, or public tunnel. A new connection token is generated each time.");
+        blurb.setText("Choose one app to share on a separate virtual display for up to 15 minutes. The client can read text and tap or scroll inside that app. Use only a trusted computer. No Pocket Agent chat history, shell, or physical-screen access. USB stays local. Wireless uses ngrok and stops after 5 minutes without successful app use. Each session gets a new access token.");
         panel.addView(blurb);
         status = new TextView(this);
         panel.addView(status);
-        startButton = button(panel, "Select app and start", this::selectApp);
+        startButton = button(panel, "Select app for USB sharing", () -> selectApp(false));
+        wirelessButton = button(panel, "Select app for wireless sharing (ngrok)", () -> {
+            if (new McpTunnelCredential(this).hasToken()) selectApp(true);
+            else editTunnelToken(true);
+        });
+        tokenButton = button(panel, "Manage ngrok authtoken", () -> editTunnelToken(false));
+        if (!ProductionMcpService.supportsWireless(this)) {
+            TextView unsupported = new TextView(this);
+            unsupported.setText("Wireless sharing is available on ARM64 builds only.");
+            panel.addView(unsupported);
+        }
         button(panel, "Copy connection details", this::copy);
         button(panel, "Stop sharing now", () -> startService(new Intent(this, ProductionMcpService.class).setAction(ProductionMcpService.STOP)));
         setContentView(scroll);
@@ -67,7 +86,37 @@ public final class ProductionMcpActivity extends Activity {
         panel.addView(button);
         return button;
     }
-    private void selectApp() {
+    private void editTunnelToken(boolean resume) {
+        if (ProductionMcpService.isSharing()) return;
+        EditText input = new EditText(this);
+        input.setHint("ngrok authtoken");
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        input.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
+        input.setSaveEnabled(false);
+        McpTunnelCredential credential = new McpTunnelCredential(this);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("ngrok authtoken")
+            .setMessage("Stored encrypted on this phone. This is not the temporary access token you share with the client.")
+            .setView(input).setNegativeButton("Cancel", null).setPositiveButton("Save", null)
+            .setNeutralButton("Forget saved token", (d, w) -> {
+                if (!ProductionMcpService.isSharing()) {
+                    toast(credential.forget() ? "Saved ngrok token removed." : "Could not remove saved token.");
+                }
+            }).create();
+        dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            if (ProductionMcpService.isSharing()) return;
+            try {
+                credential.save(input.getText().toString().trim());
+                dialog.dismiss();
+                if (resume) selectApp(true);
+                else toast("Saved ngrok token.");
+            } catch (Exception failure) {
+                input.setError("Check the token and try again.");
+            }
+        }));
+        dialog.setOnDismissListener(ignored -> input.getText().clear());
+        dialog.show();
+    }
+    private void selectApp(boolean wireless) {
         if (ProductionMcpService.isSharing()) {
             toast("Stop the current share before selecting a different app.");
             return;
@@ -94,15 +143,18 @@ public final class ProductionMcpActivity extends Activity {
             .setItems(apps.values().toArray(new String[0]), (dialog, index) -> {
                 String pkg = packages[index];
                 new AlertDialog.Builder(this).setTitle("Share " + apps.get(pkg) + "?")
-                    .setMessage("Until you stop sharing, the token holder can see and interact with this app on a virtual display. Don't share an app containing sensitive information. Android may finish an action it already accepted before you stop.")
-                    .setNegativeButton("Cancel", null).setPositiveButton("Start USB sharing", (d, button) -> {
+                    .setMessage("The temporary token holder can see and interact with this app on a virtual display. "
+                        + (wireless ? "ngrok relays this traffic. Keep Full Capture off in your ngrok account. "
+                            + "Sharing ends after 5 minutes idle or 15 minutes total. " : "Sharing ends after 15 minutes. ")
+                        + "Use only a trusted client. Android may finish an action it accepted before you stop.")
+                    .setNegativeButton("Cancel", null).setPositiveButton(wireless ? "Start wireless sharing" : "Start USB sharing", (d, button) -> {
                         try {
                             if (ProductionMcpService.isSharing()) {
                                 toast("Stop the current share first.");
                                 return;
                             }
                             startForegroundService(new Intent(this, ProductionMcpService.class)
-                                .setAction(ProductionMcpService.START).putExtra("app", pkg));
+                                .setAction(ProductionMcpService.START).putExtra("app", pkg).putExtra("wireless", wireless));
                         } catch (RuntimeException failure) {
                             toast("Could not start sharing while Android is restricting the app.");
                         }

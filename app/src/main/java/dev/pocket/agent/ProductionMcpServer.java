@@ -18,23 +18,22 @@ import org.json.JSONObject;
 
 final class ProductionMcpServer extends NanoHTTPD {
     private static final int BODY_LIMIT = 16_384;
-    private static final int SESSION_MS = 15 * 60 * 1000;
     private static final Set<String> ALLOWED_TOOLS = Set.of("phone_capabilities", "phone_open_app", "phone_observe", "phone_act");
     private static final Set<String> ACTIONS = Set.of("tap", "swipe");
     private final NativeTools nativeTools;
     private final String approvedPackage;
-    private final String owner = "usb-mcp-" + UUID.randomUUID();
+    private final String owner = "scoped-mcp-" + UUID.randomUUID();
     private final byte[] authorization;
-    private final long deadline = SystemClock.elapsedRealtime() + SESSION_MS;
+    private final McpShareLease lease;
     private final BoundedRunner runner = new BoundedRunner();
-    private volatile boolean revoked;
     private int display = -1;
     private String snapshot = "";
     private long snapshotTime;
     private int snapshotWidth, snapshotHeight;
 
-    ProductionMcpServer(Context context, String pkg, String token) throws Exception {
-        super("127.0.0.1", ProductionMcpService.PORT);
+    ProductionMcpServer(Context context, String pkg, String token, int port, McpShareLease lease) throws Exception {
+        super("127.0.0.1", port);
+        this.lease = lease;
         if (token.length() < 43) throw new IllegalArgumentException("Session token required");
         authorization = ("Bearer " + token).getBytes(StandardCharsets.UTF_8);
         approvedPackage = pkg;
@@ -57,8 +56,8 @@ final class ProductionMcpServer extends NanoHTTPD {
             clients.clear();
         }
     }
-    void revoke() { revoked = true; }
-    private boolean live() { return !revoked && SystemClock.elapsedRealtime() < deadline; }
+    void revoke() { lease.revoke(); }
+    private boolean live() { return lease.active(); }
     private void requireLive() {
         if (!live()) throw new IllegalStateException("Sharing ended");
     }
@@ -83,7 +82,7 @@ final class ProductionMcpServer extends NanoHTTPD {
     }
     @Override public Response serve(IHTTPSession req) {
         if (req.getHeaders().containsKey("origin") || !"127.0.0.1".equals(req.getRemoteIpAddress()))
-            return error(Response.Status.FORBIDDEN,null,-32000,"Local native clients only");
+            return error(Response.Status.FORBIDDEN,null,-32000,"Native MCP clients only");
         String header = req.getHeaders().getOrDefault("authorization", "");
         if (!live() || !MessageDigest.isEqual(authorization, header.getBytes(StandardCharsets.UTF_8))) {
             Response no = error(Response.Status.UNAUTHORIZED,null,-32001,"Active session bearer required");
@@ -134,6 +133,8 @@ final class ProductionMcpServer extends NanoHTTPD {
                     String name = params.getString("name");
                     JSONObject args = params.optJSONObject("arguments");
                     result = call(name, args == null ? new JSONObject() : args);
+                    // Handshakes, pings, discovery and failed tool calls do not keep the tunnel open.
+                    if (!"phone_capabilities".equals(name) && !result.optBoolean("isError")) lease.used();
                 }
                 default -> {return error(Response.Status.OK,id,-32601,"Method not found");}
             }

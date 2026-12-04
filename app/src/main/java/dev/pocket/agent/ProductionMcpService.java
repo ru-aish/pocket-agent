@@ -11,7 +11,11 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Base64;
+import com.ngrok.Forwarder;
+import com.ngrok.Session;
+import java.net.URL;
 import java.security.SecureRandom;
 
 public final class ProductionMcpService extends Service {
@@ -24,18 +28,37 @@ public final class ProductionMcpService extends Service {
     private static volatile String state = "Not sharing";
     private static volatile boolean sharing;
     private final Handler clock = new Handler(Looper.getMainLooper());
-    private final Runnable expiry = this::stopSharing;
+    private final Runnable expiry = this::checkExpiry;
+    private final Runnable startupTimeout = () -> failStart("The sharing connection timed out.");
+    private McpShareLease lease;
+    private Session session;
+    private Forwarder.Endpoint endpoint;
+    private boolean failed;
+    private void checkExpiry() {
+        if (stopped) return;
+        long remaining = lease.remainingMs();
+        if (remaining == 0) stopSharing();
+        else clock.postDelayed(expiry, remaining);
+    }
+    private void failStart(String message) {
+        if (stopped) return;
+        failed = true;
+        state = message;
+        stopSharing();
+    }
     private void stopSharing() {
         stopped = true;
-        ProductionMcpServer active = server;
-        if (active != null) active.revoke();
-        connection = null;
+        if (lease != null) lease.revoke();
+        synchronized (this) { connection = null; }
         stopSelf();
     }
     private volatile ProductionMcpServer server;
     private volatile boolean stopped;
     private boolean started;
 
+    static boolean supportsWireless(android.content.Context c) {
+        return new java.io.File(c.getApplicationInfo().nativeLibraryDir, "libngrok_java.so").isFile();
+    }
     static String status() { return state; }
     static boolean isSharing() { return sharing; }
     static String connectionDetails() { return connection; }
@@ -76,50 +99,109 @@ public final class ProductionMcpService extends Service {
             stopSelf();
             return START_NOT_STICKY;
         }
+        boolean wireless = intent.getBooleanExtra("wireless", false);
+        if (wireless && !supportsWireless(this)) {
+            failStart("Wireless sharing requires an ARM64 build.");
+            return START_NOT_STICKY;
+        }
         started = true;
         sharing = true;
-        state = "Starting USB sharing: " + pkg;
+        lease = new McpShareLease(SystemClock::elapsedRealtime, wireless);
+        String mode = wireless ? "Wireless" : "USB";
+        state = "Starting " + mode + " sharing: " + pkg;
         if (Build.VERSION.SDK_INT >= 34) startForeground(NOTICE, notice(state), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
         else startForeground(NOTICE, notice(state));
-        clock.postDelayed(expiry, 15 * 60 * 1000L);
-        new Thread(() -> start(pkg), "pocket-scoped-mcp-start").start();
+        checkExpiry();
+        clock.postDelayed(startupTimeout, 45_000L);
+        new Thread(() -> start(pkg, wireless, mode), "pocket-scoped-mcp-start").start();
         return START_NOT_STICKY;
     }
-    private void start(String pkg) {
+    private void start(String pkg, boolean wireless, String mode) {
         byte[] bytes = new byte[32];
         new SecureRandom().nextBytes(bytes);
         String token = Base64.encodeToString(bytes, Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
+        ProductionMcpServer local = null;
+        Session openedSession = null;
+        Forwarder.Endpoint openedEndpoint = null;
         try {
+            String auth = wireless ? new McpTunnelCredential(this).read() : null;
+            local = new ProductionMcpServer(this, pkg, token, wireless ? 0 : PORT, lease);
+            local.start(6000, true);
+            int localPort = local.getListeningPort();
+            if (localPort <= 0) throw new IllegalStateException("Listener not ready");
+            String loopback = "http://127.0.0.1:" + localPort;
             synchronized (this) {
-                if (stopped) return;
-                server = new ProductionMcpServer(this, pkg, token);
-                server.start(6000, true);
-                if (stopped) { server.revoke(); return; }
-                connection = Json.obj("url", "http://127.0.0.1:" + PORT + "/mcp", "bearer_token", token).toString();
-                state = "USB sharing active: " + pkg + " (up to 15 minutes)";
+                if (stopped || !lease.active()) return;
+                server = local;
+                local = null;
+            }
+            String url = loopback;
+            if (wireless) {
+                System.loadLibrary("ngrok_java");
+                openedSession = Session.withAuthtoken(auth)
+                    .addClientInfo("pocket-agent-scoped", BuildConfig.VERSION_NAME).connect();
+                Session activeSession = openedSession;
+                synchronized (this) {
+                    if (stopped || !lease.active()) return;
+                    session = openedSession;
+                    openedSession = null;
+                }
+                openedEndpoint = activeSession.httpEndpoint().scheme(com.ngrok.Http.Scheme.HTTPS)
+                    .forward(new URL(loopback));
+                URL address = new URL(openedEndpoint.getUrl());
+                if (!"https".equals(address.getProtocol()) || address.getUserInfo() != null
+                        || address.getHost().isEmpty() || address.getQuery() != null || address.getRef() != null)
+                    throw new IllegalStateException("Expected an HTTPS endpoint");
+                url = address.getProtocol() + "://" + address.getAuthority();
+            }
+            synchronized (this) {
+                if (stopped || !lease.active()) return;
+                endpoint = openedEndpoint;
+                openedEndpoint = null;
+                connection = Json.obj("url", url + "/mcp", "bearer_token", token).toString();
+                state = mode + " sharing active: " + pkg + (wireless ? " (5-minute idle limit)" : " (up to 15 minutes)");
             }
             clock.post(() -> {
-                if (!stopped) getSystemService(NotificationManager.class).notify(NOTICE, notice("USB sharing is active"));
+                if (stopped || !lease.active()) return;
+                clock.removeCallbacks(startupTimeout);
+                getSystemService(NotificationManager.class).notify(NOTICE, notice(mode + " sharing is active"));
             });
-        } catch (Exception failure) {
-            clock.post(this::stopSelf);
+        } catch (Exception | LinkageError failure) {
+            clock.post(() -> failStart(wireless
+                ? "Wireless sharing failed. Check your ngrok token, account, and connection."
+                : "USB sharing failed. Check that the local port is free."));
+        } finally {
+            if (local != null) local.stop();
+            closeTunnel(openedEndpoint, openedSession);
         }
+    }
+    private static void closeTunnel(Forwarder.Endpoint endpoint, Session session) {
+        try { if (endpoint != null) endpoint.close(); } catch (Exception ignored) {}
+        try { if (session != null) session.close(); } catch (Exception ignored) {}
     }
     @Override public void onDestroy() {
         clock.removeCallbacksAndMessages(null);
+        if (lease != null) lease.revoke();
         ProductionMcpServer close;
+        Session closeSession;
+        Forwarder.Endpoint closeEndpoint;
         synchronized (this) {
             stopped = true;
             connection = null;
-            state = "Not sharing";
+            if (!failed) state = "Not sharing";
             sharing = false;
             close = server;
             server = null;
+            closeSession = session;
+            session = null;
+            closeEndpoint = endpoint;
+            endpoint = null;
         }
         if (close != null) {
             close.revoke();
             new Thread(close::stop, "pocket-scoped-mcp-stop").start();
         }
+        new Thread(() -> closeTunnel(closeEndpoint, closeSession), "pocket-ngrok-stop").start();
         stopForeground(STOP_FOREGROUND_REMOVE);
         super.onDestroy();
     }

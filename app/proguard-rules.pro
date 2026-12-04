@@ -113,3 +113,6 @@
 
 # Release device coverage checks timer request coalescing under a superseded attempt.
 -keep class dev.pocket.agent.AutonomyScheduler$ArmRequests { *; }
+
+# ngrok SDK JNI resolves classes by name.
+-keep class com.ngrok.** { *; }

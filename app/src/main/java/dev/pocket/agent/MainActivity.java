@@ -1472,7 +1472,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
         panel.addView(button("Enable Shizuku virtual displays", this::enableVirtualDisplays));
         panel.addView(button("Notification access settings", () -> startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))));
         panel.addView(button("Choose phone permissions", this::permissions));
-        panel.addView(button("Share one app over MCP (USB)", () ->
+        panel.addView(button("Share one app over MCP", () ->
             startActivity(new Intent(this, ProductionMcpActivity.class))));
         panel.addView(button("Remote MCP servers", this::mcpSettings));
         panel.addView(text("Main-thread voice conversation"));

@@ -59,6 +59,11 @@ jobs:
             scripts/SubscriptionVoiceStartupSimulator.java
           java -cp /tmp/pocket-voice-sim dev.pocket.agent.SubscriptionVoiceLifecycleSimulator
           java -cp /tmp/pocket-voice-sim dev.pocket.agent.SubscriptionVoiceStartupSimulator
+      - name: Verify MCP session deadlines
+        run: |
+          mkdir -p /tmp/pocket-mcp-test
+          javac -d /tmp/pocket-mcp-test app/src/main/java/dev/pocket/agent/McpShareLease.java scripts/McpShareLeaseTest.java
+          java -cp /tmp/pocket-mcp-test dev.pocket.agent.McpShareLeaseTest
       - name: Test provider protocols, display ownership and private emulator provisioning
         run: |
           python3 -m pip install aiohttp==3.13.5
@@ -155,12 +160,24 @@ jobs:
           cp app/build/outputs/apk/development/app-universal-development.apk artifacts/Pocket-Agent-development-universal.apk
           python3 - <<'PY'
           from zipfile import ZipFile
-          for path, present in [('artifacts/Pocket-Agent-arm64.apk',False),('artifacts/Pocket-Agent-development-arm64.apk',True),('artifacts/Pocket-Agent-development-universal.apk',True)]:
-              with ZipFile(path) as archive:
-                  actual='lib/arm64-v8a/libngrok_java.so' in archive.namelist()
-                  assert actual is present,(path,actual)
-          print('Development-only ARM64 ngrok JNI packaging verified')
+          for variant in ('Pocket-Agent', 'Pocket-Agent-development'):
+              for abi in ('arm64', 'universal', 'x86_64'):
+                  path=f'artifacts/{variant}-{abi}.apk'
+                  with ZipFile(path) as archive:
+                      actual={name for name in archive.namelist() if name.endswith('/libngrok_java.so')}
+                      expected=set() if abi == 'x86_64' else {'lib/arm64-v8a/libngrok_java.so'}
+                      assert actual == expected,(path,actual)
+          print('ARM64-only ngrok JNI packaging verified for both variants')
           PY
+          AAPT="$ANDROID_HOME/build-tools/36.0.0/aapt"
+          "$AAPT" dump xmltree artifacts/Pocket-Agent-arm64.apk AndroidManifest.xml > /tmp/pocket-release-manifest.txt
+          "$AAPT" dump xmltree artifacts/Pocket-Agent-development-arm64.apk AndroidManifest.xml > /tmp/pocket-dev-manifest.txt
+          grep -F '.ProductionMcpService' /tmp/pocket-release-manifest.txt
+          grep -F '.DevBridgeService' /tmp/pocket-dev-manifest.txt
+          if grep -E 'DevBridgeService|DevToolsActivity' /tmp/pocket-release-manifest.txt; then
+            echo '::error::Privileged development MCP component present in production APK'
+            exit 1
+          fi
           cp app/build/outputs/apk/androidTest/release/*.apk artifacts/Pocket-Agent-tests.apk
           cp app/build/outputs/apk/androidTest/development/*.apk artifacts/Pocket-Agent-development-tests.apk
           cp fixture/build/outputs/apk/debug/*.apk artifacts/Pocket-Agent-fixture.apk
