@@ -86,16 +86,30 @@ test('Pocket Agent real HTTPS registry: list, read, run, read result; authorizat
       req.end(body);
     });
     const run={threadId:'fixture-thread',task:'Compute 7 + 5.',operationId:randomUUID()};
-    const direct=async(endpoint,name,args)=>{
+    const direct=async(endpoint,name,args,expectedMessage)=>{
       const {status,payload}=await post(endpoint,JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}}));
       assert.equal(status,200);
       assert.ok(payload.result?.isError||payload.error,JSON.stringify(payload));
+      if(expectedMessage!==undefined){
+        const details=payload.result?.content?.find(x=>x.type==='text')?.text ?? payload.error?.message;
+        assert.equal(details,expectedMessage,JSON.stringify({name,args,payload}));
+      }
     };
     await direct(readUrl,'t3_run',run);
-    for(const args of [{itemId:'foreign',textOffset:0},{itemId:'activity',textOffset:0},
-      {textOffset:1},{itemId:'long',afterPosition:0},{runId:'run-1',itemId:'long'},
-      {itemId:'long',threadId:'outside'},{runId:'run-1',threadId:'outside'}]){
-      await direct(readUrl,'t3_context',{threadId:'fixture-thread',...args});
+    const ownItem='turn-item:'+('%253A'.repeat(66));
+    const notFound='Message not found in this thread.';
+    const modeConflict='Choose one mode: page, item continuation, or run status.';
+    const wrongProject='Thread unavailable in this configured project.';
+    for(const [args,message] of [
+      [{itemId:'foreign',textOffset:0},notFound],
+      [{itemId:'activity',textOffset:0},notFound],
+      [{textOffset:1},modeConflict],
+      [{itemId:ownItem,afterPosition:0},modeConflict],
+      [{runId:'run-1',itemId:ownItem},modeConflict],
+      [{itemId:ownItem,threadId:'outside'},wrongProject],
+      [{runId:'run-1',threadId:'outside'},wrongProject],
+    ]){
+      await direct(readUrl,'t3_context',{threadId:'fixture-thread',...args},message);
     }
     for(const overrides of [{archived:true},{providerInstanceId:'other-provider'},{runtimeMode:'full-access'}]){
       changedThread=overrides;
