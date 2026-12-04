@@ -51,6 +51,10 @@
         </service>
         <service android:name=".PocketVoiceSessionService" android:exported="true"
             android:permission="android.permission.BIND_VOICE_INTERACTION" />
+        <activity android:name=".ProductionMcpActivity" android:exported="false" />
+        <service android:name=".ProductionMcpService" android:exported="false" android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Time-limited, user-started authenticated access to one app on a separate virtual display" />
+        </service>
         <activity android:name=".JarvisEnrollmentActivity" android:exported="false" />
         <service android:name=".WakeWordService" android:exported="false" android:foregroundServiceType="microphone" />
         <service android:name=".VoiceListeningService" android:exported="false"

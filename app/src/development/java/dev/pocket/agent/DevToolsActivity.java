@@ -29,7 +29,7 @@ public final class DevToolsActivity extends Activity {
         TextView title=new TextView(this);title.setText("Development MCP bridge");title.setTextSize(24);
         panel.addView(title);
         TextView warning=new TextView(this);
-        warning.setText("WARNING: this server exposes every phone agent tool and stored chat/tool history. USB/localhost access has no MCP bearer, so any process that can reach the forwarded local port can control the phone. Wireless/ngrok access still requires the MCP bearer. Start only for trusted testing, and stop when finished. The production APK has no bridge.");
+        warning.setText("WARNING: this server exposes every phone agent tool and stored chat/tool history. USB/localhost access has no MCP bearer, so any process that can reach the forwarded local port can control the phone. Wireless/ngrok access still requires the MCP bearer. Start only for trusted testing, and stop when finished. The production APK does not include this privileged developer bridge.");
         warning.setPadding(0,16,0,16);panel.addView(warning);
         status=new TextView(this);panel.addView(status);
         add(panel,"Refresh status",this::refresh);
