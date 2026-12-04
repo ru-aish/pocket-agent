@@ -20,6 +20,7 @@ import java.security.SecureRandom;
 
 public final class ProductionMcpService extends Service {
     static final String START = "dev.pocket.agent.MCP_START_ONE_APP";
+    static final String IDLE_MINUTES = "idle_minutes";
     static final String STOP = "dev.pocket.agent.MCP_STOP";
     private static final String CHANNEL = "scoped-mcp";
     private static final int NOTICE = 89;
@@ -38,7 +39,7 @@ public final class ProductionMcpService extends Service {
         if (stopped) return;
         long remaining = lease.remainingMs();
         if (remaining == 0) stopSharing();
-        else clock.postDelayed(expiry, remaining);
+        else if (remaining != McpShareLease.NO_EXPIRY) clock.postDelayed(expiry, remaining);
     }
     private void failStart(String message) {
         if (stopped) return;
@@ -104,19 +105,24 @@ public final class ProductionMcpService extends Service {
             failStart("Wireless sharing requires an ARM64 build.");
             return START_NOT_STICKY;
         }
+        int idleMinutes = intent.getIntExtra(IDLE_MINUTES, McpShareLease.DEFAULT_IDLE_MINUTES);
+        if (!McpShareLease.validIdleMinutes(idleMinutes)) {
+            failStart("Invalid idle timeout.");
+            return START_NOT_STICKY;
+        }
         started = true;
         sharing = true;
-        lease = new McpShareLease(SystemClock::elapsedRealtime, wireless);
+        lease = new McpShareLease(SystemClock::elapsedRealtime, idleMinutes);
         String mode = wireless ? "Wireless" : "USB";
         state = "Starting " + mode + " sharing: " + pkg;
         if (Build.VERSION.SDK_INT >= 34) startForeground(NOTICE, notice(state), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
         else startForeground(NOTICE, notice(state));
         checkExpiry();
         clock.postDelayed(startupTimeout, 45_000L);
-        new Thread(() -> start(pkg, wireless, mode), "pocket-scoped-mcp-start").start();
+        new Thread(() -> start(pkg, wireless, mode, idleMinutes), "pocket-scoped-mcp-start").start();
         return START_NOT_STICKY;
     }
-    private void start(String pkg, boolean wireless, String mode) {
+    private void start(String pkg, boolean wireless, String mode, int idleMinutes) {
         byte[] bytes = new byte[32];
         new SecureRandom().nextBytes(bytes);
         String token = Base64.encodeToString(bytes, Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
@@ -159,12 +165,12 @@ public final class ProductionMcpService extends Service {
                 endpoint = openedEndpoint;
                 openedEndpoint = null;
                 connection = Json.obj("url", url + "/mcp", "bearer_token", token).toString();
-                state = mode + " sharing active: " + pkg + (wireless ? " (5-minute idle limit)" : " (up to 15 minutes)");
+                state = mode + " sharing active: " + pkg + (idleMinutes == 0 ? " (no idle timeout)" : " (" + idleMinutes + "-minute idle limit)");
             }
             clock.post(() -> {
                 if (stopped || !lease.active()) return;
                 clock.removeCallbacks(startupTimeout);
-                getSystemService(NotificationManager.class).notify(NOTICE, notice(mode + " sharing is active"));
+                getSystemService(NotificationManager.class).notify(NOTICE, notice(mode + " sharing is active" + (idleMinutes == 0 ? " · no idle timeout" : "")));
             });
         } catch (Exception | LinkageError failure) {
             clock.post(() -> failStart(wireless
