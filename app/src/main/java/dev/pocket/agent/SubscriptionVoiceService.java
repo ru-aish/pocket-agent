@@ -396,6 +396,7 @@ public final class SubscriptionVoiceService extends Service implements AgentServ
             return START_NOT_STICKY;
         }
         if (!WakeWordService.acceptsRemote(this, intent)) {
+            if (ACTION_ANNOUNCE.equals(intent.getAction())) VoiceAnnouncement.rejectExpired(this, intent);
             if (lifecycle.state() == SubscriptionVoiceLifecycle.State.CLOSED) stopSelf(startId);
             return START_NOT_STICKY;
         }

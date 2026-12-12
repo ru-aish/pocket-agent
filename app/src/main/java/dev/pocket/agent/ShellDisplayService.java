@@ -482,6 +482,7 @@ public final class ShellDisplayService extends IDisplayShell.Stub {
             if(action.equals("context"))result=terminal.context(owner);
             else if(action.equals("exec"))result=terminal.execute(args,owner,displayId<0?null:displayId);
             else if(action.equals("poll"))result=terminal.poll(args.getString("session_id"),args.optLong("offset",0));
+            else if(action.equals("stop_only"))result=Json.obj("stop_requested",terminal.stopOnly(args.getString("session_id")));
             else if(action.equals("stop"))result=terminal.stop(args.getString("session_id"),args.optLong("offset",0));
             else if(action.equals("image"))result=ShellImages.read(args.getString("path"),args.optInt("max_image_dimension",1280));
             else if(action.equals("capture")) {

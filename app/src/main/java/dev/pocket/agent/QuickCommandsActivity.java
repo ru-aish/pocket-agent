@@ -74,8 +74,12 @@ public final class QuickCommandsActivity extends Activity {
     @Override protected void onStart() {
         super.onStart();
         if (!onPhone(this)) { leaveDisplay(); return; }
-        PrivateWindow.enter();
-        privateWindow = true;
+        privateWindow = PrivateWindow.tryEnter();
+        if (!privateWindow) {
+            android.widget.Toast.makeText(this, "Screen tools are busy. Try Quick commands again.",
+                android.widget.Toast.LENGTH_SHORT).show();
+            finish();
+        }
     }
 
     private void leaveDisplay() {
@@ -199,6 +203,8 @@ public final class QuickCommandsActivity extends Activity {
         sensitive = true;
         ui.title(old == null ? "Add recipient" : "Edit recipient");
         ui.note("Save a local copy on this phone. It won’t sync if a contact changes.");
+        if (old == null && initial != null && !initial.phones().get(0).number().startsWith("+"))
+            ui.detail("This contact has a local number. Enter its region below or add the country code before saving.");
         if (old == null) ui.button("Pick one phone number", false, () -> {
             try {
                 startActivityForResult(new Intent(Intent.ACTION_PICK)
@@ -244,7 +250,27 @@ public final class QuickCommandsActivity extends Activity {
     }
 
     private void save(Person old, Person replacement) {
-        home(store.replace(book, old, replacement) ? "" : "Recipients changed. Try again.");
+        persist(old, replacement, this::home);
+    }
+
+    private void persist(Person old, Person replacement, Runnable saved) {
+        Book expected = book;
+        UUID attempt = session = UUID.randomUUID();
+        gate.cancel();
+        timer.removeCallbacksAndMessages(null);
+        ui.title("Saving…");
+        new Thread(() -> {
+            Book written = store.replace(expected, old, replacement);
+            runOnUiThread(() -> {
+                if (!attempt.equals(session) || !resumed || isFinishing()) return;
+                if (written == null || !written.equals(store.read())) {
+                    home("Couldn’t confirm the change. Check saved recipients.");
+                    return;
+                }
+                book = written;
+                saved.run();
+            });
+        }, "QuickRecipientSave").start();
     }
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
@@ -397,12 +423,10 @@ public final class QuickCommandsActivity extends Activity {
         if (person.alias().isEmpty() && !person.exact(command.name())) {
             ui.button("Remember “" + command.name() + "” for " + person.display(), false, () -> {
                 Person updated = new Person(person.id(), person.display(), command.name(), person.phones());
-                if (!store.replace(book, person, updated)) { home("Recipients changed. Start again."); return; }
-                book = store.read();
-                if (book == null) { home(); return; }
-                person = updated;
-                timer.removeCallbacksAndMessages(null);
-                review(draft);
+                persist(person, updated, () -> {
+                    person = updated;
+                    review(draft);
+                });
             });
         }
         cancel();

@@ -34,7 +34,15 @@ final class AccessibilityProxyBackend implements ControlBackend {
     private static Bundle providerCall(Context context,String method,Bundle extras,boolean mutation,long timeoutMs) throws ControlException {
         final Future<Bundle> pending;
         try {
-            pending=IPC.submit(()->context.getContentResolver().call(AccessibilityBridgeProvider.uri(context),method,null,extras));
+            boolean guarded = !"release".equals(method) && !"noteInteraction".equals(method);
+            long requested = guarded ? PrivateWindow.check() : 0;
+            pending = IPC.submit(() -> {
+                // Hold this in the actual IPC worker. Cancelling a Future doesn't cancel Binder.
+                try (PrivateWindow.Lease lease = guarded ? PrivateWindow.begin(requested) : null) {
+                    if (guarded && extras.containsKey("snapshotId")) PrivateWindow.verify(extras.getString("snapshotId"));
+                    return context.getContentResolver().call(AccessibilityBridgeProvider.uri(context),method,null,extras);
+                }
+            });
         } catch(java.util.concurrent.RejectedExecutionException saturated) {
             throw new ControlException(ControlException.Code.NOT_READY,"Accessibility bridge is busy; retry after recovery");
         }
@@ -48,6 +56,7 @@ final class AccessibilityProxyBackend implements ControlBackend {
             throw new ControlException(mutation?ControlException.Code.RESULT_UNKNOWN:ControlException.Code.NOT_READY,
                 "Accessibility request was interrupted");
         } catch(ExecutionException failure) {
+            if (failure.getCause() instanceof ControlException denied) throw denied;
             throw new ControlException(mutation?ControlException.Code.RESULT_UNKNOWN:ControlException.Code.NOT_READY,
                 "Accessibility bridge process unavailable; wait for recovery");
         }
@@ -75,10 +84,6 @@ final class AccessibilityProxyBackend implements ControlBackend {
         return mutation?ControlException.Code.RESULT_UNKNOWN:ControlException.Code.NOT_READY;
     }
     private Bundle call(String method,Bundle extras) throws ControlException {
-        if (!"release".equals(method) && !"noteInteraction".equals(method)) {
-            PrivateWindow.check();
-            if (extras.containsKey("snapshotId")) PrivateWindow.verify(extras.getString("snapshotId"));
-        }
         extras.putInt("displayId",displayId);
         boolean mutation="execute".equals(method)||"startActivity".equals(method)||"prepareKeyboardText".equals(method);
         long timeout=switch(method) {

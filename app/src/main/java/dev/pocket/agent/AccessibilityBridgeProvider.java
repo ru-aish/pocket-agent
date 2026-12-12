@@ -101,7 +101,7 @@ public final class AccessibilityBridgeProvider extends ContentProvider {
                 Intent intent=new Intent(source).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                 try {
                     ActivityOptions options=ActivityOptions.makeBasic();options.setLaunchDisplayId(displayId);
-                    service.startActivity(intent,options.toBundle());
+                    service.backend().launchOnPhone(intent, options.toBundle());
                 } catch(SecurityException denied) {
                     throw new ControlException(ControlException.Code.PERMISSION_REQUIRED,"Android blocked opening content on the visible display");
                 } catch(RuntimeException rejected) {

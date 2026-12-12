@@ -9,12 +9,15 @@ There is no background or lock-screen quick mode. End any live voice conversatio
 1. Add a recipient manually or pick **one phone row** and save its local copy.
    You can keep a mobile, work and home number together. Use an international
    number or give an explicit region (for example IN) for a national number.
+   The picker can prefill an international number supplied by Contacts. If the
+   local digits cannot be verified against it, enter the region yourself.
    Numbers are stored in E.164 form so equivalent formats collide. Recipients are
    private to the app, excluded from Android backup and not synced. Edit the copy
    when a contact changes. **Saved recipients** also lets you edit or delete a shortcut.
 2. Type a command, tap **Listen now**, or tap **Wait for Hey Jarvis** for one
    30-second wake window. Say “Hey Jarvis” and pause. At the prompt, tap
-   **Speak command** and say “Call Rudra”, or type it. This is a two-step wake.
+   **Speak command**, wait for “Ready. Speak now.” and say “Call Rudra”, or type it.
+   This is a two-step wake. Detector startup counts towards the 30 seconds.
    The wake recorder releases the mic and discards its pre-roll before the command.
    Android can ignore an external audio source, so continuous wake-and-command
    dictation is intentionally unsupported. On Android 13+, speech uses only
@@ -41,9 +44,11 @@ phone's default display. Opening it on a headless display is rejected; moving
 it off the default display cancels the session. While this private screen is
 visible, Pocket rejects accessibility-backed observations and actions on all
 displays, physical-screen launches and new phone-shell commands. Prior snapshot
-IDs expire. Other work can continue, including virtual-display app, URL and
-clock launches and existing shell jobs. Third-party accessibility services
-are unchanged.
+IDs expire. If a screen operation is already in flight, retry Quick commands
+after it finishes. Other work can continue, including virtual-display app, URL
+and clock launches and existing shell jobs. You can still request a shell
+stop; polling and output wait until the private screen closes. Third-party
+accessibility services are unchanged.
 
 The **Quick commands · offline emulator** workflow tests the JVM grammar and
 review gate, then an isolated debug APK via Settings on API 35. It uses a recorded
@@ -114,7 +119,8 @@ Pocket Agent instead uses directly documented Deepgram APIs:
 - Only one STT and one TTS connection are opened per **active notification voice session**.
   The microphone stays acquired through TTS playback for interruption and follow-ups.
   It is not a permanent always-on listener and closes on idle silence or explicit Stop.
-  There is no wake-word process, greeting request, separate LLM, or polling loop.
+  The Deepgram session itself runs no wake detector, greeting request, separate
+  LLM or polling loop. The optional local Hey Jarvis listener runs separately.
 - A separate Android Keystore encrypted key is configured in Settings. It is not
   copied from the reference repository and never passed into Pi transcripts.
   The microphone permission must be granted on the device.
@@ -174,9 +180,11 @@ is needed. Default-assistant support and key mapping depend on OEM firmware.
   closure, transport failure, or rejected synthesis write marks TTS unavailable
   and releases pending playback; a 30-second flush acknowledgment watchdog
   prevents lost `Flushed` events from keeping the microphone session alive forever.
-- There is no wake-word or indefinite screen-off listener. An active user-started
-  microphone service can continue when the screen turns off, subject to OEM battery
-  and microphone policies. The default-assistant gesture remains the entrypoint.
+- The optional Hey Jarvis service can listen separately from a conversation.
+  User-started microphone services may continue with the screen off, subject
+  to OEM battery and microphone policies. Quick commands is foreground-only:
+  leaving the screen cancels its one-shot wake and any pending review.
+  The default-assistant gesture remains available for regular voice sessions.
 - The assistant UI finishes immediately after starting the voice service;
   switching apps, pressing Back and opening Recents do not stop an active session.
   Ending the voice service never issues `stop_main` or `stop_all`, but **barge-in**

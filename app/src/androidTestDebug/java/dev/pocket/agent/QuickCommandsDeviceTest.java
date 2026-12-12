@@ -99,6 +99,13 @@ public class QuickCommandsDeviceTest {
     private void see(String label) { test.runOnMainSync(() -> view(TextView.class, label)); }
     private void type(String hint, String text) { test.runOnMainSync(() -> view(EditText.class, hint).setText(text)); }
     private void pause() { SystemClock.sleep(1100); }
+    private void awaitButton(String label) {
+        until(() -> {
+            AtomicReference<Button> ready = new AtomicReference<>();
+            test.runOnMainSync(() -> ready.set(find(screen.getWindow().getDecorView(), Button.class, label)));
+            return ready.get() != null;
+        }, "Expected control: " + label);
+    }
 
     private void javascript(String expression) throws Exception {
         CountDownLatch done = new CountDownLatch(1);
@@ -162,15 +169,22 @@ public class QuickCommandsDeviceTest {
         // Exercise the production AudioRecord wait path, with an emulator mic and no speech service.
         CountDownLatch recording = new CountDownLatch(1);
         QuickSpeech real = new QuickSpeech(context, status -> recording.countDown(), ignored -> fail("Recorder failed"));
-        test.runOnMainSync(() -> real.waitForWake(() -> fail("Unexpected wake")));
+        AtomicReference<Thread> recorder = new AtomicReference<>();
+        test.runOnMainSync(() -> recorder.set(real.waitForWake(() -> fail("Unexpected wake"))));
         assertTrue("Local mic did not start", recording.await(10, TimeUnit.SECONDS));
         assertFalse(WakeWordService.isListening());
         test.runOnMainSync(real::close);
+        recorder.get().join(5000);
+        assertFalse("Wake worker did not stop", recorder.get().isAlive());
+        test.waitForIdleSync(); // The terminated worker has now posted its main-thread lease release.
+        assertEquals(30_000, QuickSpeech.WAKE_WINDOW_MS);
+        QuickSpeech expired = new QuickSpeech(context, ignored -> fail("Expired mic opened"), ignored -> {});
+        assertFalse(expired.detect(SystemClock.elapsedRealtime()));
 
         // Force close() to run after the worker queues release but before the main looper can run it.
         test.runOnMainSync(() -> {
             QuickSpeech queued = new QuickSpeech(context, ignored -> {}, ignored -> fail("Stale result")) {
-                @Override boolean detect() { return false; }
+                @Override boolean detect(long deadline) { return false; }
             };
             Thread worker = queued.waitForWake(() -> fail("Stale ready"));
             try { worker.join(1000); } catch (InterruptedException interrupted) { throw new AssertionError(interrupted); }
@@ -190,6 +204,38 @@ public class QuickCommandsDeviceTest {
                 null, null, 100, null, false, null, null, null));
             fail("Tapped private window");
         } catch (ControlException denied) { assertEquals(ControlException.Code.ACTION_REJECTED, denied.code); }
+        try { new AccessibilityProxyBackend(context, 7).observe(false, 512, 50); fail("Read other display"); }
+        catch (ControlException denied) { assertEquals(ControlException.Code.ACTION_REJECTED, denied.code); }
+        for (String action : List.of("exec", "poll", "image", "capture", "context")) {
+            try {
+                NativeTools.shell(Json.obj("action", action), request -> { throw new AssertionError("Called shell"); });
+                fail("Allowed private shell action: " + action);
+            } catch (ControlException denied) { assertEquals(ControlException.Code.ACTION_REJECTED, denied.code); }
+        }
+        JSONObject receipt = NativeTools.shell(Json.obj("action", "stop", "session_id", "fixture", "offset", 0),
+            request -> {
+                assertEquals(2, request.length());
+                assertEquals("stop_only", request.getString("action"));
+                assertEquals("fixture", request.getString("session_id"));
+                return Json.obj("stop_requested", true, "output", "must not return", "path", "must not return");
+            });
+        assertTrue(receipt.getBoolean("stop_requested"));
+        assertFalse(receipt.has("output") || receipt.has("path"));
+    }
+
+    private boolean failureRecorded(String id) {
+        try (StateStore store = new StateStore(context)) {
+            org.json.JSONArray events = store.recentEvents();
+            for (int i = 0; i < events.length(); i++) {
+                JSONObject event = events.optJSONObject(i);
+                if (id.equals(event.optString("id")) && "voice_delivery_error".equals(event.optString("type"))) {
+                    assertEquals("Speech request expired before playback", event.optString("error"));
+                    assertFalse(event.has("message"));
+                    return true;
+                }
+            }
+            return false;
+        }
     }
 
     private void heard(String... alternatives) {
@@ -203,6 +249,15 @@ public class QuickCommandsDeviceTest {
         assertTrue(CredentialStore.isEmulator());
         assertEquals("Only on a fresh disposable emulator", "fresh", InstrumentationRegistry.getArguments().getString("sandbox"));
         assertTrue(new QuickBook(context).read().people().isEmpty());
+        dev.pocket.android.QuickWindowFixture.verify();
+        long queued = PrivateWindow.check();
+        try (PrivateWindow.Lease operation = PrivateWindow.begin(queued)) {
+            assertFalse("Overlapped a bridge operation", PrivateWindow.tryEnter());
+        }
+        assertTrue(PrivateWindow.tryEnter());
+        PrivateWindow.leave();
+        try (PrivateWindow.Lease obsolete = PrivateWindow.begin(queued)) { fail("Ran stale queued IPC"); }
+        catch (ControlException denied) { assertEquals(ControlException.Code.STALE_OBSERVATION, denied.code); }
         // App-owned, empty display. Check both a headless launch and both halves of a reparent.
         android.view.Display phone = rule.getActivity().getDisplay();
         assertTrue(QuickCommandsActivity.onPhone(phone, null));
@@ -228,6 +283,9 @@ public class QuickCommandsDeviceTest {
             Intent queuedSubscription = SubscriptionVoiceSettings.conversationIntent(context);
             Intent queuedAnnouncement = VoiceAnnouncement.intent(context, VoiceAnnouncement.fromEvent(new JSONObject()
                 .put("id", java.util.UUID.randomUUID().toString()).put("message", "Fixture").put("listenAfter", true)));
+            Intent subscriptionAnnouncement = new Intent(queuedAnnouncement)
+                .setClass(context, SubscriptionVoiceService.class).setAction(SubscriptionVoiceService.ACTION_ANNOUNCE)
+                .putExtra("id", java.util.UUID.randomUUID().toString());
             assertTrue(WakeWordService.acceptsRemote(context, queuedWake));
             long beforePrivate = PrivateWindow.check();
             PrivateWindow.observed(beforePrivate, "fixture");
@@ -240,18 +298,29 @@ public class QuickCommandsDeviceTest {
             assertFalse(WakeWordService.isListening());
             rejectAutomation();
             assertFalse(WakeWordService.acceptsRemote(context, SubscriptionVoiceSettings.wakeIntent(context)));
-            for (Intent request : List.of(queuedWake, queuedSubscription, queuedAnnouncement)) {
+            // Each service's later announcement is an ordered delivery barrier for its earlier start.
+            for (Intent request : List.of(queuedWake, queuedSubscription, queuedAnnouncement, subscriptionAnnouncement)) {
                 assertFalse(WakeWordService.acceptsRemote(context, request));
-                context.startService(request);
+                assertEquals(request.getComponent(), context.startService(request));
             }
-            test.waitForIdleSync();
-            until(() -> !VoiceListeningService.isRunning() && !SubscriptionVoiceService.isRunning(),
-                "Remote service was not rejected");
+            for (Intent request : List.of(queuedAnnouncement, subscriptionAnnouncement)) {
+                until(() -> failureRecorded(request.getStringExtra("id")), "Missing announcement rejection");
+            }
+            until(() -> {
+                AtomicReference<Boolean> stopped = new AtomicReference<>();
+                test.runOnMainSync(() -> stopped.set(!VoiceListeningService.isRunning() && !SubscriptionVoiceService.isRunning()));
+                return stopped.get();
+            }, "Remote service was not rejected");
             assertFalse(AgentService.isRunning());
             assertNull(QuickBook.canonical("2025550142", ""));
             assertNull(QuickBook.canonical("2025550142", "ZZ"));
             assertEquals("+12025550142", QuickBook.canonical("202-555-0142", "US"));
             assertEquals("+12025550142", QuickBook.canonical("+1 (202) 555-0142", ""));
+            assertEquals("+12025550142", QuickBook.pickedNumber("202-555-0142", "+12025550142"));
+            assertEquals("2025550142", QuickBook.pickedNumber("202-555-0142", null));
+            assertEquals("2025550142", QuickBook.pickedNumber("202-555-0142", "+12025550143"));
+            assertNull(QuickBook.pickedNumber("+12025550142", "+12025550143"));
+            assertNull(QuickBook.pickedNumber("202-555-0142", "not a number"));
             test.runOnMainSync(() -> {
                 assertTrue(screen.hasWindowFocus());
                 assertTrue((screen.getWindow().getAttributes().flags & WindowManager.LayoutParams.FLAG_SECURE) != 0);
@@ -263,7 +332,7 @@ public class QuickCommandsDeviceTest {
                     }
                 };
                 screen.speechFactory = (c, status, callback) -> fixture = new QuickSpeech(c, status, callback) {
-                    @Override boolean detect() throws Exception {
+                    @Override boolean detect(long deadline) throws Exception {
                         fixtureWake();
                         return true;
                     }
@@ -278,6 +347,7 @@ public class QuickCommandsDeviceTest {
             type("work", "+12025550143");
             pause();
             tap("Save recipient");
+            awaitButton("Prepare");
             pause();
             type(COMMAND, "Call Rudra");
             pause();
@@ -290,7 +360,7 @@ public class QuickCommandsDeviceTest {
             see("Review call");
             pause();
             tap("Remember “rudra” for Rudrakumar");
-            see("Open dialer");
+            awaitButton("Open dialer");
             pause();
             assertTrue(attempts.isEmpty());
             test.runOnMainSync(() -> {
@@ -301,15 +371,18 @@ public class QuickCommandsDeviceTest {
             assertIntent(0, Intent.ACTION_DIAL, "tel", "+12025550143", null);
 
             tap("Wait for Hey Jarvis");
-            until(() -> {
-                AtomicReference<Button> ready = new AtomicReference<>();
-                test.runOnMainSync(() -> ready.set(find(screen.getWindow().getDecorView(), Button.class, "Speak command")));
-                return ready.get() != null;
-            }, "PCM fixture did not trigger the local prompt");
+            awaitButton("Speak command");
             pause();
             tap("Speak command");
             pause();
-            test.runOnMainSync(() -> fixture.onPartialResults(new Bundle()));
+            test.runOnMainSync(() -> fixture.onReadyForSpeech(new Bundle()));
+            see("Ready. Speak now.");
+            test.runOnMainSync(() -> {
+                fixture.onBeginningOfSpeech();
+                fixture.onPartialResults(new Bundle());
+                fixture.onReadyForSpeech(new Bundle());
+            });
+            see("Listening on this phone…");
             see("Local speech");
             heard("Message Rudra on mobile saying Call Mira when you arrive.");
             see("Call Mira when you arrive.");
@@ -328,9 +401,18 @@ public class QuickCommandsDeviceTest {
             heard("Call Rudra", "Text Rudra");
             see("Try one clear call or text command.");
             tap("Listen now");
+            QuickSpeech obsolete = fixture;
             tap("Cancel");
             heard("Call Rudra on mobile");
             see("Quick commands");
+            tap("Listen now");
+            test.runOnMainSync(() -> {
+                obsolete.onReadyForSpeech(new Bundle());
+                obsolete.onBeginningOfSpeech();
+                obsolete.onError(1);
+            });
+            see("Test fixture · speech alternatives");
+            tap("Cancel");
             // A spoken reply may resolve one visible choice or dictate a body, never open an app.
             type(COMMAND, "Text Rudra");
             tap("Prepare");
@@ -352,7 +434,7 @@ public class QuickCommandsDeviceTest {
             QuickBook book = new QuickBook(context);
             QuickCommand.Book before = book.read();
             QuickCommand.Person old = before.people().get(0);
-            assertTrue(book.replace(before, old, new QuickCommand.Person(old.id(), old.display(), "Rudy",
+            assertNotNull(book.replace(before, old, new QuickCommand.Person(old.id(), old.display(), "Rudy",
                 List.of(new QuickCommand.Phone("mobile", "+12025550144")))));
             tap("Open dialer");
             see("Review changed or expired. Start again.");

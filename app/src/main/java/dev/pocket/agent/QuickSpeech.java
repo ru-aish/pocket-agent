@@ -33,6 +33,8 @@ class QuickSpeech implements RecognitionListener, AutoCloseable {
     private final Handler main = new Handler(Looper.getMainLooper());
     private SpeechRecognizer recognizer;
     private volatile boolean cancelled;
+    private boolean speechEntered;
+    static final long WAKE_WINDOW_MS = 30_000;
     private volatile AudioRecord microphone;
 
     QuickSpeech(Context context, Consumer<String> status, Consumer<List<String>> result) {
@@ -44,11 +46,12 @@ class QuickSpeech implements RecognitionListener, AutoCloseable {
     // The wake and ASR microphones are separate. Android may silently ignore EXTRA_AUDIO_SOURCE,
     // so command capture needs an explicit new tap after the wake recorder has been released.
     Thread waitForWake(Runnable ready) {
-        main.postDelayed(() -> finish(null), 35_000);
+        long deadline = SystemClock.elapsedRealtime() + WAKE_WINDOW_MS;
+        main.postDelayed(() -> finish(null), WAKE_WINDOW_MS);
         WakeWordService.pauseForLocalMic();
         Thread worker = new Thread(() -> {
             boolean detected = false;
-            try { detected = detect(); }
+            try { detected = detect(deadline); }
             catch (Exception unavailable) { /* No speech or recorder errors in device logs. */ }
             finally {
                 boolean triggered = detected;
@@ -56,7 +59,7 @@ class QuickSpeech implements RecognitionListener, AutoCloseable {
                 context.getMainExecutor().execute(() -> {
                     WakeWordService.resumeAfterLocalMic();
                     if (cancelled) return;
-                    if (!triggered) { finish(null); return; }
+                    if (!triggered || expired(deadline)) { finish(null); return; }
                     close();
                     ready.run();
                 });
@@ -66,27 +69,31 @@ class QuickSpeech implements RecognitionListener, AutoCloseable {
         return worker;
     }
 
-    boolean detect() throws Exception {
+    private boolean expired(long deadline) {
+        return cancelled || SystemClock.elapsedRealtime() >= deadline;
+    }
+
+    boolean detect(long deadline) throws Exception {
+        if (expired(deadline)) return false;
         try (JarvisDetector detector = new JarvisDetector(context)) {
             JarvisTrigger trigger = new JarvisTrigger(detector, JarvisProfile.read(context));
             int rate = JarvisDetector.SAMPLE_RATE;
             int channel = AudioFormat.CHANNEL_IN_MONO, format = AudioFormat.ENCODING_PCM_16BIT;
             int min = AudioRecord.getMinBufferSize(rate, channel, format);
-            if (min < 0 || cancelled || context.checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+            if (min < 0 || expired(deadline) || context.checkSelfPermission(Manifest.permission.RECORD_AUDIO)
                     != PackageManager.PERMISSION_GRANTED) return false;
             AudioRecord record = new AudioRecord(WakeWordSettings.audioSource(context), rate, channel,
                 format, Math.max(min, rate * 2));
             try {
                 microphone = record;
-                if (cancelled) return false;
+                if (expired(deadline)) return false;
                 float threshold = WakeWordSettings.threshold(context);
                 short[] block = new short[JarvisDetector.FRAME_SAMPLES];
                 record.startRecording();
                 if (record.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) return false;
-                main.post(() -> { if (!cancelled) status.accept("Say “Hey Jarvis”, then wait for the prompt."); });
-                long deadline = SystemClock.elapsedRealtime() + 30_000;
-                while (!cancelled && SystemClock.elapsedRealtime() < deadline) {
-                    if (record.read(block, 0, block.length) != block.length) return false;
+                main.post(() -> { if (!expired(deadline)) status.accept("Say “Hey Jarvis”, then wait for the prompt."); });
+                while (!expired(deadline)) {
+                    if (record.read(block, 0, block.length) != block.length || expired(deadline)) return false;
                     byte[] tail = trigger.accept(block, threshold);
                     if (tail != null) {
                         Arrays.fill(tail, (byte) 0);
@@ -121,7 +128,7 @@ class QuickSpeech implements RecognitionListener, AutoCloseable {
                     main.removeCallbacksAndMessages(null);
                     main.postDelayed(() -> finish(null), 15_000);
                     try {
-                        status.accept("Listening on this phone…");
+                        status.accept("Starting microphone…");
                         recognizer.startListening(request);
                     } catch (RuntimeException unavailable) { finish(null); }
                 }
@@ -135,9 +142,19 @@ class QuickSpeech implements RecognitionListener, AutoCloseable {
     }
     @Override public void onError(int error) { finish(null); }
     @Override public void onPartialResults(Bundle ignored) {}
-    @Override public void onReadyForSpeech(Bundle ignored) {}
-    @Override public void onBeginningOfSpeech() {}
-    @Override public void onEndOfSpeech() {}
+    @Override public void onReadyForSpeech(Bundle ignored) {
+        if (!cancelled && !speechEntered) status.accept("Ready. Speak now.");
+    }
+    @Override public void onBeginningOfSpeech() {
+        if (cancelled) return;
+        speechEntered = true;
+        status.accept("Listening on this phone…");
+    }
+    @Override public void onEndOfSpeech() {
+        if (cancelled) return;
+        speechEntered = true;
+        status.accept("Checking speech…");
+    }
     @Override public void onRmsChanged(float ignored) {}
     @Override public void onBufferReceived(byte[] ignored) {}
     @Override public void onEvent(int type, Bundle ignored) {}

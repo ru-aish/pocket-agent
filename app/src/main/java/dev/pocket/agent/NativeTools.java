@@ -275,13 +275,34 @@ final class NativeTools implements AutoCloseable {
         if (name.equals("phone_screen")) return screenLease(args,owner);
         try {
             JSONObject spec=definition(name);validate(args,spec.getJSONObject("inputSchema"));
-            if(name.equals("phone_shell")){String action=args.getString("action");if(action.equals("acquire")||action.equals("release"))return screenLease(Json.obj("action",action),owner);PrivateWindow.check();return displays.terminal(args,owner,displayGeneration);}
+            if (name.equals("phone_shell")) {
+                String action = args.getString("action");
+                if (action.equals("acquire") || action.equals("release")) return screenLease(Json.obj("action", action), owner);
+                return shell(args, request -> displays.terminal(request, owner, displayGeneration));
+            }
             if(!spec.getJSONObject("annotations").getBoolean("readOnlyHint")) return operations.execute(args.getString("operation_id"),name,args,()->dispatch(name,args,owner));
             return dispatch(name,args,owner);
         } catch(ControlException e) {return Json.failure(e.code.name(),e.getMessage());}
         catch(SecurityException e) {return Json.failure("PERMISSION_REQUIRED","Android denied access");}
         catch(Exception e) {return Json.failure("RESULT_UNKNOWN","Operation unavailable; inspect current state before repeating");}
     }
+    interface Terminal { JSONObject call(JSONObject request) throws Exception; }
+
+    static JSONObject shell(JSONObject args, Terminal terminal) throws Exception {
+        PrivateWindow.Lease lease;
+        try { lease = PrivateWindow.begin(PrivateWindow.check()); }
+        catch (ControlException denied) {
+            // Ordinary stop polls stdout too. Keep only cancellation available in private mode.
+            if (!"stop".equals(args.getString("action"))) throw denied;
+            String id = args.getString("session_id");
+            JSONObject receipt = terminal.call(Json.obj("action", "stop_only", "session_id", id));
+            if (!receipt.has("stop_requested")) return Json.failure("RESULT_UNKNOWN", "Could not confirm shell cancellation");
+            return Json.obj("session_id", id, "stop_requested", receipt.getBoolean("stop_requested"),
+                "retry_safe", false, "stop_note", "Child processes may remain. Inspect output after closing the private screen.");
+        }
+        try (lease) { return terminal.call(args); }
+    }
+
     /** Preserve a usable record and advance pagination even for escape-heavy extras. */
     static JSONObject boundedNotification(AndroidNotificationActions.Entry n,JSONArray messages) {
         JSONObject full=Json.obj("notification_key",n.notificationKey(),"posted_at_ms",n.postedAt(),
@@ -386,7 +407,10 @@ final class NativeTools implements AutoCloseable {
                     if(android.view.KeyCharacterMap.load(android.view.KeyCharacterMap.VIRTUAL_KEYBOARD).getEvents(text.toCharArray())==null)
                         throw new ControlException(UNSUPPORTED,"These characters cannot be typed by the Android virtual keyboard; no text was sent");
                     target.prepareKeyboardText(action);
-                    displays.text(owner,text,displayGeneration);
+                    try (PrivateWindow.Lease lease = PrivateWindow.begin(PrivateWindow.check())) {
+                        PrivateWindow.verify(action.snapshotId());
+                        displays.text(owner,text,displayGeneration);
+                    }
                     result=new ControlBackend.Result("dispatched","Real keyboard text dispatched; observe and reopen to verify persistence");
                 }else if(action.kind()==ControlBackend.Kind.KEY && !"enter".equals(action.key()) && !physical(a)) {
                     target.validateAction(action);
@@ -400,7 +424,10 @@ final class NativeTools implements AutoCloseable {
                     if(!physicalInteractive||physicalLocked)
                         throw new ControlException(UNSUPPORTED,"Virtual-display Home/Back/Recents are unavailable while the physical device is asleep or locked; use in-app semantic or gesture navigation");
                     int key=switch(action.key()==null?"":action.key()) {case "back"->4;case "home"->3;case "recents"->187;default->throw new ControlException(UNSUPPORTED,"Key must be home, back, recents or enter");};
-                    displays.key(owner,key,displayGeneration);
+                    try (PrivateWindow.Lease lease = PrivateWindow.begin(PrivateWindow.check())) {
+                        PrivateWindow.verify(action.snapshotId());
+                        displays.key(owner,key,displayGeneration);
+                    }
                     result=new ControlBackend.Result("dispatched","Display-targeted key accepted; task outcome not yet verified");
                 }else result=target.execute(action);
                 return Json.tool(Json.obj("status",result.status(),"message",result.message(),"display_target",displayTarget(a),"display_id",displays.display(owner,physical(a),displayGeneration)));

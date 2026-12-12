@@ -5,14 +5,35 @@ import java.util.LinkedHashSet;
 
 /** Main-process gate for Pocket's own automation only. Do not change system accessibility settings. */
 final class PrivateWindow {
-    private static int visible;
+    private static int visible, inFlight;
     private static long epoch;
     private static final LinkedHashSet<String> snapshots = new LinkedHashSet<>();
 
-    static synchronized void enter() {
+    // Don't block the UI thread on Binder. Refuse private entry while an existing operation
+    // drains, and refuse a queued operation if private entry happened since it was requested.
+    static synchronized boolean tryEnter() {
+        if (inFlight != 0) return false;
         visible++;
         epoch++;
         snapshots.clear();
+        return true;
+    }
+
+    static synchronized Lease begin(long requested) throws ControlException {
+        if (requested != check()) throw stale();
+        inFlight++;
+        return new Lease();
+    }
+
+    static final class Lease implements AutoCloseable {
+        private boolean released;
+        private Lease() {}
+        @Override public void close() {
+            synchronized (PrivateWindow.class) {
+                if (!released) inFlight--;
+                released = true;
+            }
+        }
     }
 
     static synchronized void leave() { visible--; }

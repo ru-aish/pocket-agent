@@ -75,9 +75,13 @@ final class ShellTerminal {
             "offset",offset,"next_offset",offset+count,"output_bytes",length,"has_more",offset+count<length,"output_path",output.getAbsolutePath(),
             "output_streams","stdout and stderr combined","retry_safe",false);
     }
-    JSONObject stop(String id,long offset) throws Exception {
+    boolean stopOnly(String id) {
         job(id);Process process=processes.get(id);
         if(process!=null&&process.isAlive())process.destroy();
-        JSONObject result=poll(id,offset);result.put("stop_requested",process!=null);result.put("stop_note","The command shell was signalled. Child processes may remain; inspect them before repeating work.");return result;
+        return process!=null;
+    }
+    JSONObject stop(String id,long offset) throws Exception {
+        boolean requested=stopOnly(id);
+        JSONObject result=poll(id,offset);result.put("stop_requested",requested);result.put("stop_note","The command shell was signalled. Child processes may remain; inspect them before repeating work.");return result;
     }
 }

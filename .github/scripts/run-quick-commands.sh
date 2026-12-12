@@ -14,7 +14,7 @@ device shell svc wifi disable
 device shell svc data disable
 device shell input keyevent KEYCODE_WAKEUP
 device shell wm dismiss-keyguard
-device shell screenrecord --size 720x1280 --bit-rate 1800000 --time-limit 100 /sdcard/quick.mp4 &
+device shell screenrecord --size 720x1280 --bit-rate 1800000 --time-limit 180 /sdcard/quick.mp4 &
 recording=$!
 finish() {
   device shell pkill -INT screenrecord || true

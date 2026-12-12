@@ -89,6 +89,7 @@ public final class VoiceListeningService extends Service implements AgentService
         if (ACTION_STOP.equals(action)) { stopSelf(); return START_NOT_STICKY; }
         if (!ACTION_START.equals(action) && !ACTION_ANNOUNCE.equals(action)) return START_NOT_STICKY;
         if (!WakeWordService.acceptsRemote(this, intent)) {
+            if (ACTION_ANNOUNCE.equals(intent.getAction())) VoiceAnnouncement.rejectExpired(this, intent);
             if (!started) stopSelf(startId);
             return START_NOT_STICKY;
         }

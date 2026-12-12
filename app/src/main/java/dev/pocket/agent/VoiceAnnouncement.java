@@ -34,6 +34,15 @@ final class VoiceAnnouncement {
             .putExtra("listenAfter", request.listenAfter));
     }
 
+    static void rejectExpired(Context context, Intent intent) {
+        // No voice service startup, transcript, private-screen detail or spoken content in the event.
+        String id = intent.getStringExtra("id");
+        if (id == null) return;
+        try { UUID.fromString(id); }
+        catch (IllegalArgumentException invalid) { return; }
+        AgentService.reportVoiceFailure(context, id, "Speech request expired before playback");
+    }
+
     static VoiceAnnouncement fromIntent(Intent intent) {
         String id = intent.getStringExtra("id");
         String message = intent.getStringExtra("message");

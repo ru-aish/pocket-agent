@@ -119,16 +119,45 @@ public final class AndroidScreenBackend implements ControlBackend {
         }
         return null;
     }
-    private AccessibilityNodeInfo freshRoot() throws ControlException {
-        if (android.os.Build.VERSION.SDK_INT>=33) service.clearCache();
-        SparseArray<List<AccessibilityWindowInfo>> all=service.getWindowsOnAllDisplays();
-        List<AccessibilityWindowInfo> windows=all==null?null:all.get(displayId);
-        if (windows != null) for (AccessibilityWindowInfo w : windows) {
-            if (PRIVATE_TITLE.equals(text(w.getTitle()))) {
-                noteInteraction(android.os.SystemClock.uptimeMillis());
-                throw new ControlException(ACTION_REJECTED, "Private Pocket window");
+    // Inspect the whole inventory before selecting the requested display. Never treat a
+    // missing physical display or incomplete inventory as proof there is no private UI.
+    static <T> void requirePublicWindows(SparseArray<List<T>> all, java.util.function.Function<T,CharSequence> title)
+            throws ControlException {
+        if (all == null || all.get(Display.DEFAULT_DISPLAY) == null || all.get(Display.DEFAULT_DISPLAY).isEmpty())
+            throw new ControlException(NOT_READY, "Physical window inventory unavailable");
+        for (int i = 0; i < all.size(); i++) {
+            List<T> windows = all.valueAt(i);
+            if (windows == null) throw new ControlException(NOT_READY, "Window inventory unavailable");
+            for (T window : windows) {
+                if (window == null) throw new ControlException(NOT_READY, "Incomplete window inventory");
+                if (PRIVATE_TITLE.equals(text(title.apply(window))))
+                    throw new ControlException(ACTION_REJECTED, "Private Pocket window");
             }
         }
+    }
+
+    private List<AccessibilityWindowInfo> publicWindows() throws ControlException {
+        if (android.os.Build.VERSION.SDK_INT>=33) service.clearCache();
+        SparseArray<List<AccessibilityWindowInfo>> all = service.getWindowsOnAllDisplays();
+        try { requirePublicWindows(all, AccessibilityWindowInfo::getTitle); }
+        catch (ControlException denied) {
+            noteInteraction(android.os.SystemClock.uptimeMillis());
+            throw denied;
+        }
+        return all.get(displayId);
+    }
+
+    public void launchOnPhone(android.content.Intent intent, Bundle options) throws ControlException {
+        if (displayId != Display.DEFAULT_DISPLAY) throw new ControlException(INVALID_ARGUMENT, "Phone display required");
+        onMain(() -> {
+            publicWindows();
+            service.startActivity(intent, options);
+            return null;
+        });
+    }
+
+    private AccessibilityNodeInfo freshRoot() throws ControlException {
+        List<AccessibilityWindowInfo> windows = publicWindows();
         AccessibilityNodeInfo root=windowRoot(windows,true,false,0);
         if(root==null)root=windowRoot(windows,false,true,0);
         if(root==null)root=windowRoot(windows,false,false,AccessibilityWindowInfo.TYPE_APPLICATION);
@@ -207,7 +236,8 @@ public final class AndroidScreenBackend implements ControlBackend {
         });
         return await(future,7_000);
     }
-    private void takeScreenshotAttempt(int maxDimension,CompletableFuture<Capture> future,int throttleRetriesRemaining) {
+    private void takeScreenshotAttempt(int maxDimension,CompletableFuture<Capture> future,int throttleRetriesRemaining) throws ControlException {
+        publicWindows(); // Includes a retry posted well after the original observation.
         service.takeScreenshot(displayId,service.getMainExecutor(),new AccessibilityService.TakeScreenshotCallback() {
             @Override public void onSuccess(AccessibilityService.ScreenshotResult screenshot) {
                 Bitmap hardware=null,software=null,scaled=null;
