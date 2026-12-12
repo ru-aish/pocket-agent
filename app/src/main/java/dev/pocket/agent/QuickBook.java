@@ -84,8 +84,10 @@ final class QuickBook {
             String label = switch (cursor.getInt(2)) {
                 case Phone.TYPE_WORK -> "work";
                 case Phone.TYPE_HOME -> "home";
-                default -> "mobile";
+                case Phone.TYPE_MOBILE -> "mobile";
+                default -> null;
             };
+            if (label == null) return null;
             return new Person(UUID.randomUUID().toString(), name, "", List.of(new QuickCommand.Phone(label, digits)));
         } catch (RuntimeException unavailable) {
             return null;

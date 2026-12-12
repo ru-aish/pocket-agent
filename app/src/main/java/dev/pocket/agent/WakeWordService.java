@@ -29,7 +29,7 @@ public final class WakeWordService extends Service {
     static final String ACTION_ENABLE = "dev.pocket.agent.WAKE_ENABLE";
     static final String ACTION_DISABLE = "dev.pocket.agent.WAKE_DISABLE";
     static final String EXTRA_WAKE_PREROLL = "dev.pocket.agent.WAKE_PREROLL";
-    private static final java.util.concurrent.atomic.AtomicInteger enrollmentSessions = new java.util.concurrent.atomic.AtomicInteger();
+    private static final java.util.concurrent.atomic.AtomicInteger localMicOwners = new java.util.concurrent.atomic.AtomicInteger();
     private static final int NOTIFICATION = 41;
     private static final String CHANNEL = "wakeword";
     private static volatile WakeWordService running;
@@ -88,13 +88,13 @@ public final class WakeWordService extends Service {
         if (service != null) { service.transitioning = false; service.resume(); }
     }
 
-    static void pauseForEnrollment() {
-        enrollmentSessions.incrementAndGet();
+    static void pauseForLocalMic() {
+        localMicOwners.incrementAndGet();
         pauseForConversation();
     }
 
-    static void resumeAfterEnrollment() {
-        if (enrollmentSessions.updateAndGet(n -> Math.max(0, n - 1)) > 0) return;
+    static void resumeAfterLocalMic() {
+        if (localMicOwners.updateAndGet(n -> Math.max(0, n - 1)) > 0) return;
         WakeWordService service = running;
         if (service != null) { service.transitioning = false; service.resume(); }
     }
@@ -157,7 +157,13 @@ public final class WakeWordService extends Service {
     }
 
     private synchronized void resume() {
-        if (!enabled || transitioning || recording.get() || (enrollmentSessions.get() != 0)) return;
+        if (!enabled || transitioning || recording.get() || localMicOwners.get() != 0) return;
+        // A slow model load can outlive pauseAndWait. Never share a detector with a retiring loop.
+        if (thread != null) {
+            long expected = generation;
+            main.postDelayed(() -> { if (expected == generation) resume(); }, 100);
+            return;
+        }
         if (VoiceListeningService.isActive() || SubscriptionVoiceService.isActive()) {
             paused = true; return;
         }
@@ -208,7 +214,7 @@ public final class WakeWordService extends Service {
                 throw new IllegalStateException("Microphone initialization failed");
             // Pausing while ONNX loads must not allow a late microphone acquisition.
             synchronized (this) {
-                if (!recording.get() || paused || (enrollmentSessions.get() != 0)) return;
+                if (session != generation || !recording.get() || paused || localMicOwners.get() != 0) return;
                 microphone = record;
                 record.startRecording();
                 if (record.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING)
@@ -225,9 +231,12 @@ public final class WakeWordService extends Service {
                 pending = 0;
                 wakeTail = trigger.accept(data, threshold);
                 if (wakeTail != null) {
-                    triggered = true;
-                    transitioning = true;
-                    recording.set(false);
+                    synchronized (this) {
+                        if (session != generation || !recording.get()) return;
+                        triggered = true;
+                        transitioning = true;
+                        recording.set(false);
+                    }
                 }
             }
         } catch (Exception error) {
@@ -247,7 +256,7 @@ public final class WakeWordService extends Service {
             main.post(() -> {
                 // A foreground mic owner may have paused and already released us since this wake.
                 if (session != generation) return;
-                if (handoff && enabled && !paused && enrollmentSessions.get() == 0) {
+                if (handoff && enabled && !paused && localMicOwners.get() == 0) {
                     paused = true;
                     getSystemService(NotificationManager.class).notify(
                         NOTIFICATION, notification("Active voice conversation"));
@@ -262,7 +271,7 @@ public final class WakeWordService extends Service {
                         resume();
                     }
                 } else if (enabled && !paused && !VoiceListeningService.isActive() && !SubscriptionVoiceService.isActive()
-                        && !(enrollmentSessions.get() != 0)) {
+                        && localMicOwners.get() == 0) {
                     transitioning = false;
                     if (needsBackoff) {
                         getSystemService(NotificationManager.class).notify(NOTIFICATION,

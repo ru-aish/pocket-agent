@@ -54,7 +54,7 @@ public final class QuickCommandsActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
-        WakeWordService.pauseForEnrollment();
+        WakeWordService.pauseForLocalMic();
         resumed = true;
         Person imported = picked;
         picked = null;
@@ -68,7 +68,7 @@ public final class QuickCommandsActivity extends Activity {
         resumed = false;
         clear();
         ui.clear();
-        WakeWordService.resumeAfterEnrollment();
+        WakeWordService.resumeAfterLocalMic();
         super.onPause();
     }
 
@@ -320,12 +320,12 @@ public final class QuickCommandsActivity extends Activity {
         ui.title(dial ? "Review call" : "Review text");
         ui.detail(person.display());
         ui.note(phone.masked());
-        if (!dial) ui.detail(draft);
+        TextView message = dial ? null : ui.detail(draft);
         ui.note((dial ? "You’ll tap Call in the dialer." : "You’ll tap Send in Messages.")
             + " Review expires in 20 seconds.");
         gate.bind(plan);
         timer.postDelayed(() -> home("Review expired. Start again."), 20_000);
-        ui.button(dial ? "Open dialer" : "Open draft", true, () -> open(plan));
+        ui.button(dial ? "Open dialer" : "Open draft", true, () -> open(plan, message));
         if (!dial) ui.button("Edit message", false, () -> body(draft));
         if (person.alias().isEmpty() && !person.exact(command.name())) {
             ui.button("Remember “" + command.name() + "” for " + person.display(), false, () -> {
@@ -341,11 +341,11 @@ public final class QuickCommandsActivity extends Activity {
         cancel();
     }
 
-    private void open(Review plan) {
+    private void open(Review plan, TextView message) {
         Book current = store.read();
         String handler = handoff.resolve(this, command.action(), phone.number());
         Review now = new Review(plan.token(), session, book.revision(), person, phone, command.action(),
-            plan.body(), handler, permissions(), plan.created());
+            message == null ? null : message.getText().toString(), handler, permissions(), plan.created());
         if (!gate.tap(now, SystemClock.elapsedRealtime(), interactive() && book.equals(current))) {
             home("Review changed or expired. Start again."); return;
         }

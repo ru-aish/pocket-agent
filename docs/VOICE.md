@@ -1,5 +1,42 @@
 # Pocket Agent voice assistant (Android)
 
+## Quick commands (foreground only)
+
+Open **Settings → Voice & wake word → Quick commands**. This screen pauses the usual
+Hey Jarvis listener. Closing it restores that listener if it was already enabled.
+There is no background or lock-screen quick mode. End any live voice conversation first.
+
+1. Add a recipient manually or pick **one phone row** and save its local copy.
+   You can keep a mobile, work and home number together. Saved recipients are
+   private to the app, excluded from Android backup and not synced. Edit the copy
+   when a contact changes. **Saved recipients** also lets you edit or delete a shortcut.
+2. Type a command, tap **Listen now**, or tap **Wait for Hey Jarvis** for one
+   30-second wake window. Wait for the prompt, then say “Hey Jarvis, call Rudra”.
+   The same local detector keeps 800 ms of audio before the trigger and captures
+   five seconds after it. Audio stays in memory. On Android 13+, speech uses only
+   an installed [on-device recognizer](https://developer.android.com/reference/android/speech/SpeechRecognizer)
+   for the selected language. If unavailable or uncertain, type instead.
+3. Resolve any suggestions or number choices. “Call Rudra” can suggest
+   **Rudrakumar**, but won't assume the match. **Remember** is a separate tap.
+   Only a unique saved name or explicit shortcut skips that question.
+4. Check the recipient, number label, ending and exact text. Within 20 seconds tap
+   **Open dialer** or **Open draft**, then use Call or Send in the default app.
+   [Android receives](https://developer.android.com/guide/components/intents-common)
+   only an explicit DIAL or SENDTO intent after the review. A changed book,
+   changed handler, interrupted review or second tap cannot repeat the handoff.
+
+Examples: “Please phone Alex on work”, “Rudra ko message bhejo”, “રુદ્ર ને કૉલ કર”,
+“रुद्र को मैसेज भेजो”. For “Message Alex saying Call Mira when you arrive”, the text
+after “saying” is one literal draft. A reply like “the second one” applies only to
+the visible list. Conflicting final speech alternatives, unsupported channels, raw
+numbers and shared endpoints stop the flow. Speech never launches another app.
+
+The **Quick commands · offline emulator** workflow tests the JVM grammar and
+review gate, then an isolated debug APK via Settings on API 35. It uses a recorded
+PCM wake fixture, synthetic recognition results and fake app handlers. The recording
+is enabled in that test alone. This does not validate live speech quality,
+installed recognizer support or any OEM dialer/messaging behavior.
+
 ## Product contract
 
 Pocket Agent remains the assistant and subagent host. Android's selected digital-assistant

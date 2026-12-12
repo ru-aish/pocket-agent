@@ -74,9 +74,19 @@ public class QuickCommandsDeviceTest {
         return null;
     }
 
+    // Only labels and headings from the disposable fixture, never text inputs.
+    private String summary(View v) {
+        if (v instanceof EditText) return "";
+        if (v instanceof TextView text) return "[" + text.getText() + "]";
+        StringBuilder visible = new StringBuilder();
+        if (v instanceof ViewGroup group) for (int i = 0; i < group.getChildCount(); i++)
+            visible.append(summary(group.getChildAt(i)));
+        return visible.toString();
+    }
+
     private <T extends View> T view(Class<T> type, String label) {
         T v = find(screen.getWindow().getDecorView(), type, label);
-        assertNotNull("Missing control: " + label, v);
+        assertNotNull("Missing control: " + label + "; UI: " + summary(screen.getWindow().getDecorView()), v);
         return v;
     }
 
@@ -152,7 +162,7 @@ public class QuickCommandsDeviceTest {
     @Test public void isolatedSettingsToReviewAndInterceptedAndroidIntents() throws Exception {
         assertEquals("dev.pocket.agent.uipreview", context.getPackageName());
         assertTrue(CredentialStore.isEmulator());
-        assertEquals("Only on a fresh disposable emulator", InstrumentationRegistry.getArguments().getString("sandbox"), "fresh");
+        assertEquals("Only on a fresh disposable emulator", "fresh", InstrumentationRegistry.getArguments().getString("sandbox"));
         assertTrue(new QuickBook(context).read().people().isEmpty());
         for (String permission : List.of(Manifest.permission.READ_CONTACTS, Manifest.permission.CALL_PHONE,
                 Manifest.permission.SEND_SMS)) assertEquals(PackageManager.PERMISSION_DENIED, context.checkSelfPermission(permission));
@@ -164,6 +174,7 @@ public class QuickCommandsDeviceTest {
             settings();
             screen = (QuickCommandsActivity) test.waitForMonitorWithTimeout(opened, 10000);
             assertNotNull(screen);
+            until(screen::hasWindowFocus, "Quick commands did not gain focus");
             test.addMonitor(block);
             assertFalse(WakeWordService.isListening());
             test.runOnMainSync(() -> {
@@ -237,6 +248,21 @@ public class QuickCommandsDeviceTest {
             tap("Cancel");
             heard("Call Rudra on mobile");
             see("Quick commands");
+            // A spoken reply may resolve one visible choice or dictate a body, never open an app.
+            type(COMMAND, "Text Rudra");
+            tap("Prepare");
+            tap("Speak a reply");
+            heard("Work");
+            see("What should it say?");
+            tap("Speak a reply");
+            heard("yes");
+            see("Review text");
+            see("yes");
+            test.runOnMainSync(() -> view(TextView.class, "yes").setText("changed"));
+            tap("Open draft");
+            see("Review changed or expired. Start again.");
+            assertEquals(2, attempts.size());
+
             type(COMMAND, "Call Rudra on mobile");
             tap("Prepare");
             see("Open dialer");
@@ -247,6 +273,32 @@ public class QuickCommandsDeviceTest {
                 List.of(new QuickCommand.Phone("mobile", "+12025550144")))));
             tap("Open dialer");
             see("Review changed or expired. Start again.");
+            assertEquals(2, attempts.size());
+            // A missing default is not permission to launch an unbound chooser.
+            QuickHandoff normal = screen.handoff;
+            test.runOnMainSync(() -> screen.handoff = new QuickHandoff() {
+                @Override String defaultPackage(Context c, QuickCommand.Action a) { return null; }
+            });
+            type(COMMAND, "Call Rudy");
+            tap("Prepare");
+            see("No supported default app. Check Android settings.");
+            test.runOnMainSync(() -> screen.handoff = normal);
+
+            // Cover and reopen the real activity. A review cannot survive losing the foreground.
+            type(COMMAND, "Call Rudy");
+            tap("Prepare");
+            see("Open dialer");
+            test.removeMonitor(block);
+            Instrumentation.ActivityMonitor openedCover = test.addMonitor(MainActivity.class.getName(), null, false);
+            test.runOnMainSync(() -> screen.startActivity(new Intent(screen, MainActivity.class)));
+            Activity cover = test.waitForMonitorWithTimeout(openedCover, 10000);
+            assertNotNull(cover);
+            until(WakeWordService::isListening, "Original wake did not resume in background");
+            test.runOnMainSync(cover::finish);
+            until(() -> screen.hasWindowFocus() && !WakeWordService.isListening(), "Did not return to local mode");
+            test.addMonitor(block);
+            see("Quick commands");
+            test.runOnMainSync(() -> assertNull(find(screen.getWindow().getDecorView(), Button.class, "Open dialer")));
             assertEquals(2, attempts.size());
             assertFalse(SubscriptionVoiceService.isActive());
             assertFalse(VoiceListeningService.isActive());

@@ -75,7 +75,7 @@ class QuickSpeech implements RecognitionListener, AutoCloseable {
                     main.removeCallbacksAndMessages(null);
                     main.postDelayed(() -> finish(null), waitForWake ? 50_000 : 15_000);
                     if (waitForWake) {
-                        WakeWordService.pauseForEnrollment(); // keep exclusivity until the recorder is released
+                        WakeWordService.pauseForLocalMic(); // keep exclusivity until the recorder is released
                         new Thread(() -> capture(request), "QuickWake").start();
                     } else listen(request);
                 }
@@ -99,7 +99,7 @@ class QuickSpeech implements RecognitionListener, AutoCloseable {
         } catch (Exception unavailable) {
             // No speech or recorder errors in device logs.
         } finally {
-            main.post(WakeWordService::resumeAfterEnrollment);
+            main.post(WakeWordService::resumeAfterLocalMic);
         }
         if (pcm == null || cancelled) { main.post(() -> finish(null)); return; }
         main.post(() -> listen(request));
