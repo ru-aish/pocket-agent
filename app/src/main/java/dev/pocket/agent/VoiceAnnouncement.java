@@ -27,11 +27,20 @@ final class VoiceAnnouncement {
     }
 
     static Intent intent(Context context, VoiceAnnouncement request) {
-        return new Intent(context, VoiceListeningService.class)
+        return WakeWordService.remoteRequest(new Intent(context, VoiceListeningService.class)
             .setAction(VoiceListeningService.ACTION_ANNOUNCE)
             .putExtra("id", request.id)
             .putExtra("message", request.message)
-            .putExtra("listenAfter", request.listenAfter);
+            .putExtra("listenAfter", request.listenAfter));
+    }
+
+    static void rejectExpired(Context context, Intent intent) {
+        // No voice service startup, transcript, private-screen detail or spoken content in the event.
+        String id = intent.getStringExtra("id");
+        if (id == null) return;
+        try { UUID.fromString(id); }
+        catch (IllegalArgumentException invalid) { return; }
+        AgentService.reportVoiceFailure(context, id, "Speech request expired before playback");
     }
 
     static VoiceAnnouncement fromIntent(Intent intent) {

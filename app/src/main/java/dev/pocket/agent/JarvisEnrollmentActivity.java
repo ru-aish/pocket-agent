@@ -39,7 +39,7 @@ public final class JarvisEnrollmentActivity extends Activity {
 
     @Override public void onCreate(Bundle saved) {
         super.onCreate(saved);
-        WakeWordService.pauseForEnrollment();
+        WakeWordService.pauseForLocalMic();
         if (saved != null) {
             position = Math.max(0, Math.min(PROMPTS.length-1, saved.getInt("position")));
             for (int i=0; i<samples.length; i++) samples[i] = saved.getFloatArray("sample"+i);
@@ -225,7 +225,7 @@ public final class JarvisEnrollmentActivity extends Activity {
     }
 
     private void releaseEnrollmentPause() {
-        if(enrollmentPauseReleased.compareAndSet(false,true))WakeWordService.resumeAfterEnrollment();
+        if(enrollmentPauseReleased.compareAndSet(false,true))WakeWordService.resumeAfterLocalMic();
     }
 
     @Override protected void onDestroy() {

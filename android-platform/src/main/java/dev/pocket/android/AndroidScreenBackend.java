@@ -35,6 +35,8 @@ import static dev.pocket.control.ControlException.Code.*;
 
 /** Fresh Android-only driver. Invoke public methods on a worker, never the main thread. */
 public final class AndroidScreenBackend implements ControlBackend {
+    // Check again in the accessibility process in case an IPC request was already in flight.
+    public static final String PRIVATE_TITLE = "Pocket Agent · Private commands";
     private final AccessibilityService service;
     private final int displayId;
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -117,10 +119,67 @@ public final class AndroidScreenBackend implements ControlBackend {
         }
         return null;
     }
-    private AccessibilityNodeInfo freshRoot() {
+    // The caller still holds the private-window lease. A sleeping phone may omit display 0
+    // entirely while a leased headless display remains active. Don't infer sleep from absence.
+    static <T> void requirePublicWindows(SparseArray<List<T>> all, int target, int phoneState,
+            java.util.function.Function<T,CharSequence> title) throws ControlException {
+        if (all == null || all.get(target) == null || all.get(target).isEmpty())
+            throw new ControlException(NOT_READY, "Target window inventory unavailable");
+        boolean headlessOnly = target > Display.DEFAULT_DISPLAY && phoneState == Display.STATE_OFF;
+        if (!headlessOnly && (all.get(Display.DEFAULT_DISPLAY) == null || all.get(Display.DEFAULT_DISPLAY).isEmpty()))
+            throw new ControlException(NOT_READY, "Physical window inventory unavailable");
+        for (int i = 0; i < all.size(); i++) {
+            List<T> windows = all.valueAt(i);
+            if (windows == null) throw new ControlException(NOT_READY, "Window inventory unavailable");
+            for (T window : windows) {
+                if (window == null) throw new ControlException(NOT_READY, "Incomplete window inventory");
+                if (PRIVATE_TITLE.equals(text(title.apply(window))))
+                    throw new ControlException(ACTION_REJECTED, "Private Pocket window");
+            }
+        }
+    }
+
+    private List<AccessibilityWindowInfo> publicWindows() throws ControlException {
         if (android.os.Build.VERSION.SDK_INT>=33) service.clearCache();
-        SparseArray<List<AccessibilityWindowInfo>> all=service.getWindowsOnAllDisplays();
-        List<AccessibilityWindowInfo> windows=all==null?null:all.get(displayId);
+        SparseArray<List<AccessibilityWindowInfo>> all = service.getWindowsOnAllDisplays();
+        int phoneState = Display.STATE_UNKNOWN;
+        if (displayId > Display.DEFAULT_DISPLAY && all != null
+                && (all.get(Display.DEFAULT_DISPLAY) == null || all.get(Display.DEFAULT_DISPLAY).isEmpty())) {
+            Display phone = service.getSystemService(DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY);
+            if (phone != null) phoneState = phone.getState();
+        }
+        try { requirePublicWindows(all, displayId, phoneState, AccessibilityWindowInfo::getTitle); }
+        catch (ControlException denied) {
+            noteInteraction(android.os.SystemClock.uptimeMillis());
+            throw denied;
+        }
+        return all.get(displayId);
+    }
+
+    public void launchOnPhone(android.content.Intent intent) throws ControlException {
+        if (displayId != Display.DEFAULT_DISPLAY) throw new ControlException(INVALID_ARGUMENT, "Phone display required");
+        onMain(() -> {
+            publicWindows();
+            launchChecked(() -> {
+                android.app.ActivityOptions options = android.app.ActivityOptions.makeBasic();
+                options.setLaunchDisplayId(displayId);
+                service.startActivity(intent, options.toBundle());
+            });
+            return null;
+        });
+    }
+
+    static void launchChecked(Runnable launch) throws ControlException {
+        try { launch.run(); }
+        catch (SecurityException denied) {
+            throw new ControlException(PERMISSION_REQUIRED, "Android blocked opening content on the visible display");
+        } catch (RuntimeException rejected) {
+            throw new ControlException(ACTION_REJECTED, "Android rejected opening content on the visible display");
+        }
+    }
+
+    private AccessibilityNodeInfo freshRoot() throws ControlException {
+        List<AccessibilityWindowInfo> windows = publicWindows();
         AccessibilityNodeInfo root=windowRoot(windows,true,false,0);
         if(root==null)root=windowRoot(windows,false,true,0);
         if(root==null)root=windowRoot(windows,false,false,AccessibilityWindowInfo.TYPE_APPLICATION);
@@ -199,7 +258,8 @@ public final class AndroidScreenBackend implements ControlBackend {
         });
         return await(future,7_000);
     }
-    private void takeScreenshotAttempt(int maxDimension,CompletableFuture<Capture> future,int throttleRetriesRemaining) {
+    private void takeScreenshotAttempt(int maxDimension,CompletableFuture<Capture> future,int throttleRetriesRemaining) throws ControlException {
+        publicWindows(); // Includes a retry posted well after the original observation.
         service.takeScreenshot(displayId,service.getMainExecutor(),new AccessibilityService.TakeScreenshotCallback() {
             @Override public void onSuccess(AccessibilityService.ScreenshotResult screenshot) {
                 Bitmap hardware=null,software=null,scaled=null;

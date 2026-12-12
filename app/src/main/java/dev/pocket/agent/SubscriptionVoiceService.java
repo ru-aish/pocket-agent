@@ -54,6 +54,7 @@ public final class SubscriptionVoiceService extends Service implements AgentServ
     interface Observer { void onVoiceState(boolean active, String status); }
     private static final java.util.Set<Observer> observers = new java.util.concurrent.CopyOnWriteArraySet<>();
     static boolean isActive() { return active; }
+    static boolean isRunning() { return instance != null; }
     static void observe(Observer observer) {
         observers.add(observer);
         observer.onVoiceState(active, voiceStatus);
@@ -391,6 +392,11 @@ public final class SubscriptionVoiceService extends Service implements AgentServ
         if (intent == null) { stopSelf(startId); return START_NOT_STICKY; }
         if (ACTION_STOP.equals(intent.getAction())) { lifecycle.close(); stopSelf(); return START_NOT_STICKY; }
         if (!ACTION_START_CONVERSATION.equals(intent.getAction()) && !ACTION_ANNOUNCE.equals(intent.getAction())) {
+            if (lifecycle.state() == SubscriptionVoiceLifecycle.State.CLOSED) stopSelf(startId);
+            return START_NOT_STICKY;
+        }
+        if (!WakeWordService.acceptsRemote(this, intent)) {
+            if (ACTION_ANNOUNCE.equals(intent.getAction())) VoiceAnnouncement.rejectExpired(this, intent);
             if (lifecycle.state() == SubscriptionVoiceLifecycle.State.CLOSED) stopSelf(startId);
             return START_NOT_STICKY;
         }
