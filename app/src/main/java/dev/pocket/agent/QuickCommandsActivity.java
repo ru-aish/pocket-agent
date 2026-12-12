@@ -13,6 +13,7 @@ import android.os.PowerManager;
 import android.os.SystemClock;
 import android.provider.ContactsContract;
 import android.text.InputType;
+import android.view.Display;
 import android.view.WindowManager;
 import android.widget.EditText;
 import android.widget.TextView;
@@ -35,7 +36,7 @@ public final class QuickCommandsActivity extends Activity {
     QuickHandoff handoff = new QuickHandoff();
     QuickSpeech.Factory speechFactory = QuickSpeech::new;
     private QuickSpeech speech;
-    private boolean resumed, sensitive, ownsMic;
+    private boolean resumed, sensitive, ownsMic, privateWindow;
     private Person picked;
     private String notice;
     private int language;
@@ -45,26 +46,58 @@ public final class QuickCommandsActivity extends Activity {
     private Person person;
     private Phone phone;
 
+    static boolean onPhone(Activity host) {
+        return onPhone(host.getDisplay(), host.getWindow().getDecorView().getDisplay());
+    }
+
+    static boolean onPhone(Display activity, Display decor) {
+        // Decor has no display until attached. On reparent, reject disagreement in either direction.
+        return activity != null && activity.getDisplayId() == Display.DEFAULT_DISPLAY
+            && (decor == null || decor.getDisplayId() == Display.DEFAULT_DISPLAY);
+    }
+
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
-        setTitle(dev.pocket.android.AndroidScreenBackend.PRIVATE_TITLE);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        if (!onPhone(this)) { finish(); return; }
+        setTitle(dev.pocket.android.AndroidScreenBackend.PRIVATE_TITLE);
+        getWindow().getDecorView().getViewTreeObserver().addOnPreDrawListener(() -> {
+            if (onPhone(this)) return true;
+            // A task can move displays without creating a new activity. Never draw a private frame there.
+            leaveDisplay();
+            return false;
+        });
         store = new QuickBook(this);
         ui = new QuickScreen(this, this::interactive);
     }
 
     @Override protected void onStart() {
         super.onStart();
+        if (!onPhone(this)) { leaveDisplay(); return; }
         PrivateWindow.enter();
+        privateWindow = true;
+    }
+
+    private void leaveDisplay() {
+        if (isFinishing()) return;
+        releaseCommand();
+        releaseWindow();
+        finish();
+    }
+
+    private void releaseWindow() {
+        if (privateWindow) PrivateWindow.leave();
+        privateWindow = false;
     }
 
     @Override protected void onStop() {
-        PrivateWindow.leave();
+        releaseWindow();
         super.onStop();
     }
 
     @Override protected void onResume() {
         super.onResume();
+        if (!privateWindow || !onPhone(this)) { leaveDisplay(); return; }
         ownsMic = !VoiceListeningService.isRunning() && !SubscriptionVoiceService.isRunning();
         if (ownsMic) WakeWordService.pauseForLocalMic();
         resumed = true;
@@ -76,17 +109,22 @@ public final class QuickCommandsActivity extends Activity {
         if (imported != null && book != null) editor(null, imported);
     }
 
-    @Override protected void onPause() {
+    private void releaseCommand() {
         resumed = false;
         clear();
-        ui.clear();
+        if (ui != null) ui.clear();
         if (ownsMic) WakeWordService.resumeAfterLocalMic();
         ownsMic = false;
+    }
+
+    @Override protected void onPause() {
+        releaseCommand();
         super.onPause();
     }
 
     @Override public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        if (resumed && !onPhone(this)) { leaveDisplay(); return; }
         if (!hasFocus && resumed && (sensitive || speech != null)) home("Interrupted. Start again.");
     }
 
@@ -96,7 +134,7 @@ public final class QuickCommandsActivity extends Activity {
     }
 
     private boolean interactive() {
-        return resumed && hasWindowFocus() && !isFinishing() && !isDestroyed() && unlocked();
+        return resumed && onPhone(this) && hasWindowFocus() && !isFinishing() && !isDestroyed() && unlocked();
     }
 
     private void clear() {

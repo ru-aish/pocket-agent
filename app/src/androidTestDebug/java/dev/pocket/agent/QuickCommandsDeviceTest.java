@@ -6,6 +6,8 @@ import android.app.Instrumentation;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.hardware.display.DisplayManager;
+import android.hardware.display.VirtualDisplay;
 import android.os.Bundle;
 import android.os.SystemClock;
 import android.speech.SpeechRecognizer;
@@ -201,6 +203,20 @@ public class QuickCommandsDeviceTest {
         assertTrue(CredentialStore.isEmulator());
         assertEquals("Only on a fresh disposable emulator", "fresh", InstrumentationRegistry.getArguments().getString("sandbox"));
         assertTrue(new QuickBook(context).read().people().isEmpty());
+        // App-owned, empty display. Check both a headless launch and both halves of a reparent.
+        android.view.Display phone = rule.getActivity().getDisplay();
+        assertTrue(QuickCommandsActivity.onPhone(phone, null));
+        assertFalse(QuickCommandsActivity.onPhone(null, null));
+        VirtualDisplay empty = context.getSystemService(DisplayManager.class).createVirtualDisplay(
+            "QuickDisplayFixture", 480, 800, 240, null, DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY);
+        assertNotNull(empty);
+        try {
+            android.view.Display other = empty.getDisplay();
+            assertNotNull(other);
+            assertFalse(QuickCommandsActivity.onPhone(other, null));
+            assertFalse(QuickCommandsActivity.onPhone(phone, other));
+            assertFalse(QuickCommandsActivity.onPhone(other, phone));
+        } finally { empty.release(); }
         for (String permission : List.of(Manifest.permission.READ_CONTACTS, Manifest.permission.CALL_PHONE,
                 Manifest.permission.SEND_SMS)) assertEquals(PackageManager.PERMISSION_DENIED, context.checkSelfPermission(permission));
         context.getSharedPreferences("wakeword", 0).edit().putBoolean("enabled", true).apply();

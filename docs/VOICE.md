@@ -36,9 +36,12 @@ the visible list. Conflicting final speech alternatives, unsupported channels, r
 numbers and shared endpoints stop the flow. Speech never launches another app.
 
 Queued assistant starts and announcements cannot acquire the mic during a
-local session or replay after it closes. Pocket's own screen tools pause while
-this private window is visible, and prior snapshot IDs expire. This doesn't
-disable third-party accessibility services or revoke already running shell jobs.
+local session or replay after it closes. Quick commands only runs on the
+phone's default display. Opening it on a headless display is rejected; moving
+it off the default display cancels the session. While this private screen is
+visible, Pocket pauses its own screen automation across **all** displays and
+rejects new shell commands. Prior snapshot IDs expire. This doesn't disable
+third-party accessibility services or revoke already running shell jobs.
 
 The **Quick commands · offline emulator** workflow tests the JVM grammar and
 review gate, then an isolated debug APK via Settings on API 35. It uses a recorded
