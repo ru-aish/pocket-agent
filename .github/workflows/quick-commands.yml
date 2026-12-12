@@ -1,0 +1,49 @@
+name: Quick commands · offline emulator
+on:
+  push:
+    branches: ['quick/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: quick-commands-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  local:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Test grammar, ambiguity and single-use gate
+        run: |
+          javac -d /tmp/quick app/src/main/java/dev/pocket/agent/QuickCommand.java scripts/QuickCommandTest.java
+          java -cp /tmp/quick dev.pocket.agent.QuickCommandTest
+      - uses: android-actions/setup-android@v4
+      - run: sdkmanager 'platforms;android-36' 'build-tools;36.0.0'
+      - uses: gradle/actions/setup-gradle@v5
+      - name: Build isolated debug APK and tests
+        run: ./gradlew --no-daemon -PuiPreview :app:assembleDebug :app:assembleDebugAndroidTest
+      - name: Allow hardware-assisted emulator execution
+        run: sudo chmod 666 /dev/kvm
+      - name: Test Android settings through intercepted handoff
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -no-boot-anim
+          script: bash .github/scripts/run-quick-commands.sh
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: quick-commands-evidence
+          path: app/build/outputs/quick-evidence/
+          if-no-files-found: ignore
+          retention-days: 14

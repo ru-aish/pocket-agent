@@ -40,6 +40,7 @@ public final class WakeWordService extends Service {
     private volatile Thread thread;
     private volatile boolean paused, transitioning;
     private volatile boolean enabled;
+    private volatile long generation;
     private volatile float threshold = JarvisDetector.DEFAULT_THRESHOLD;
     private JarvisDetector detector;
     private WakeAcknowledgementSound acknowledgementSound;
@@ -163,7 +164,8 @@ public final class WakeWordService extends Service {
         paused = false;
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return;
         recording.set(true);
-        thread = new Thread(this::detectLoop, "HeyJarvisDetector");
+        long session = ++generation;
+        thread = new Thread(() -> detectLoop(session), "HeyJarvisDetector");
         thread.setDaemon(true);
         thread.start();
     }
@@ -177,6 +179,7 @@ public final class WakeWordService extends Service {
     }
 
     private synchronized void pause() {
+        generation++;
         paused = true;
         recording.set(false);
         AudioRecord old = microphone;
@@ -185,7 +188,7 @@ public final class WakeWordService extends Service {
         }
     }
 
-    private void detectLoop() {
+    private void detectLoop(long session) {
         Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO);
         AudioRecord record = null;
         boolean triggered = false;
@@ -211,36 +214,20 @@ public final class WakeWordService extends Service {
                 if (record.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING)
                     throw new IllegalStateException("Microphone record permission unavailable");
             }
-            final JarvisProfile.Profile profile = JarvisProfile.read(this);
+            JarvisTrigger trigger = new JarvisTrigger(detector, JarvisProfile.read(this));
             short[] data = new short[1280];
             int pending = 0;
-            short[][] history = new short[10][1280];
-            int historyPosition = 0;
             while (recording.get()) {
                 int n = record.read(data, pending, data.length - pending);
                 if (n <= 0) { failed = recording.get(); break; }
                 pending += n;
                 if (pending != data.length) continue;
                 pending = 0;
-                System.arraycopy(data, 0, history[historyPosition], 0, data.length);
-                historyPosition = (historyPosition + 1) % history.length;
-                float baseConfidence = detector.process(data);
-                float confidence = profile == null ? baseConfidence
-                    : profile.adjust(detector.featureSnapshot(), baseConfidence);
-                if (confidence >= threshold) {
+                wakeTail = trigger.accept(data, threshold);
+                if (wakeTail != null) {
                     triggered = true;
                     transitioning = true;
                     recording.set(false);
-                    wakeTail = new byte[history.length * data.length * 2];
-                    for (int block = 0; block < history.length; block++) {
-                        short[] pcm = history[(historyPosition + block) % history.length];
-                        for (int i = 0; i < pcm.length; i++) {
-                            int offset = (block * pcm.length + i) * 2;
-                            wakeTail[offset] = (byte) pcm[i];
-                            wakeTail[offset + 1] = (byte) (pcm[i] >>> 8);
-                        }
-                    }
-                    Log.i("JarvisWake", "Hey Jarvis detected (confidence=" + confidence + ")");
                 }
             }
         } catch (Exception error) {
@@ -258,7 +245,9 @@ public final class WakeWordService extends Service {
             final boolean needsBackoff = failed;
             final byte[] finalWakeTail = wakeTail;
             main.post(() -> {
-                if (handoff && enabled && !paused) {
+                // A foreground mic owner may have paused and already released us since this wake.
+                if (session != generation) return;
+                if (handoff && enabled && !paused && enrollmentSessions.get() == 0) {
                     paused = true;
                     getSystemService(NotificationManager.class).notify(
                         NOTIFICATION, notification("Active voice conversation"));

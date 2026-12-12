@@ -1,0 +1,94 @@
+package dev.pocket.agent;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.database.Cursor;
+import android.net.Uri;
+import android.provider.ContactsContract;
+import android.provider.ContactsContract.CommonDataKinds.Phone;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+import static dev.pocket.agent.QuickCommand.Book;
+import static dev.pocket.agent.QuickCommand.Person;
+
+/** User-owned snapshots, not an address-book index. No queries except the row a picker returned. */
+final class QuickBook {
+    static final List<String> LABELS = List.of("mobile", "work", "home");
+    private final SharedPreferences prefs;
+
+    QuickBook(Context context) {
+        prefs = context.getSharedPreferences("quick-recipients", Context.MODE_PRIVATE);
+    }
+
+    Book read() {
+        try {
+            String raw = prefs.getString("book", null);
+            if (raw == null) return new Book("", List.of());
+            JSONObject json = new JSONObject(raw);
+            JSONArray people = json.getJSONArray("people");
+            ArrayList<Person> entries = new ArrayList<>();
+            for (int i = 0; i < people.length(); i++) {
+                JSONObject item = people.getJSONObject(i);
+                ArrayList<QuickCommand.Phone> numbers = new ArrayList<>();
+                for (String label : LABELS) if (item.has(label)) {
+                    String value = item.getString(label);
+                    if (!value.equals(QuickCommand.number(value))) return null;
+                    numbers.add(new QuickCommand.Phone(label, value));
+                }
+                entries.add(new Person(item.getString("id"), item.getString("name"),
+                    item.getString("alias"), numbers));
+            }
+            return new Book(json.getString("revision"), entries);
+        } catch (RuntimeException | JSONException invalid) {
+            return null; // Never search a partial book.
+        }
+    }
+
+    boolean replace(Book before, Person old, Person replacement) {
+        if (!before.equals(read())) return false;
+        ArrayList<Person> people = new ArrayList<>(before.people());
+        if (old != null && !people.remove(old)) return false;
+        if (replacement != null) people.add(replacement);
+        try {
+            JSONArray entries = new JSONArray();
+            for (Person person : people) {
+                JSONObject item = new JSONObject().put("id", person.id())
+                    .put("name", person.display()).put("alias", person.alias());
+                for (QuickCommand.Phone endpoint : person.phones()) item.put(endpoint.label(), endpoint.number());
+                entries.put(item);
+            }
+            JSONObject book = new JSONObject().put("revision", UUID.randomUUID().toString()).put("people", entries);
+            prefs.edit().putString("book", book.toString()).apply();
+            return true;
+        } catch (JSONException invalid) {
+            return false;
+        }
+    }
+
+    static Person picked(Context context, Uri uri) {
+        if (uri == null || !"content".equals(uri.getScheme())
+                || !ContactsContract.AUTHORITY.equals(uri.getAuthority())
+                || uri.getLastPathSegment() == null || !uri.getLastPathSegment().matches("[0-9]+")) return null;
+        String[] projection = { Phone.DISPLAY_NAME, Phone.NUMBER, Phone.TYPE, Phone.MIMETYPE, Phone._ID };
+        try (Cursor cursor = context.getContentResolver().query(uri, projection, null, null, null)) {
+            if (cursor == null || !cursor.moveToFirst() || cursor.getCount() != 1
+                    || !Phone.CONTENT_ITEM_TYPE.equals(cursor.getString(3))
+                    || !uri.getLastPathSegment().equals(cursor.getString(4))) return null;
+            String name = cursor.getString(0);
+            String digits = QuickCommand.number(cursor.getString(1));
+            if (name == null || digits == null) return null;
+            String label = switch (cursor.getInt(2)) {
+                case Phone.TYPE_WORK -> "work";
+                case Phone.TYPE_HOME -> "home";
+                default -> "mobile";
+            };
+            return new Person(UUID.randomUUID().toString(), name, "", List.of(new QuickCommand.Phone(label, digits)));
+        } catch (RuntimeException unavailable) {
+            return null;
+        }
+    }
+}

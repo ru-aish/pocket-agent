@@ -1022,6 +1022,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
             case "assistant" -> chooseAssistant();case "wake-on" -> enableWakeWord();case "wake-off" -> startService(new Intent(this,WakeWordService.class).setAction(WakeWordService.ACTION_DISABLE));
             case "battery" -> startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
             case "exact-alarms" -> startActivity(new Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,Uri.parse("package:"+getPackageName())));
+            case "quick-commands" -> startActivity(new Intent(this, QuickCommandsActivity.class));
             case "advanced" -> {showAllSettings=true;settings();}
             case "activity-advanced" -> autonomyActivity();
             case "stop-all" -> {AutonomyStore.requestEnabled(this,false,error->runOnUiThread(()->toast("Could not pause automation")));RuntimeHost runtime=RuntimeOwner.peekHost();if(runtime!=null)runtime.dispatch(json("action","stop_all"));if(AgentService.isRunning())startService(new Intent(this,AgentService.class).setAction(AgentService.ACTION_STOP));}

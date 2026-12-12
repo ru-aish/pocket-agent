@@ -1,0 +1,264 @@
+package dev.pocket.agent;
+
+import android.Manifest;
+import android.app.Activity;
+import android.app.Instrumentation;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.os.Bundle;
+import android.os.SystemClock;
+import android.speech.SpeechRecognizer;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowManager;
+import android.webkit.WebView;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.TextView;
+import androidx.test.ext.junit.runners.AndroidJUnit4;
+import androidx.test.platform.app.InstrumentationRegistry;
+import androidx.test.rule.ActivityTestRule;
+import java.io.DataInputStream;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
+import org.junit.Rule;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import static org.junit.Assert.*;
+
+@RunWith(AndroidJUnit4.class)
+public class QuickCommandsDeviceTest {
+    public static class Sink extends Activity {
+        @Override protected void onCreate(Bundle saved) { super.onCreate(saved); finish(); }
+    }
+
+    @Rule public ActivityTestRule<MainActivity> rule = new ActivityTestRule<>(MainActivity.class);
+    private final Instrumentation test = InstrumentationRegistry.getInstrumentation();
+    private final Context context = test.getTargetContext();
+    private final List<Intent> attempts = new ArrayList<>();
+    private QuickCommandsActivity screen;
+    private QuickSpeech fixture;
+    private static final String COMMAND = "Call a name or text someone saying…";
+
+    private final Instrumentation.ActivityMonitor block = new Instrumentation.ActivityMonitor() {
+        @Override public Instrumentation.ActivityResult onStartActivity(Intent intent) {
+            attempts.add(new Intent(intent));
+            return new Instrumentation.ActivityResult(Activity.RESULT_CANCELED, null);
+        }
+    };
+
+    private void until(BooleanSupplier predicate, String label) {
+        long deadline = SystemClock.elapsedRealtime() + 15_000;
+        while (SystemClock.elapsedRealtime() < deadline) {
+            if (predicate.getAsBoolean()) return;
+            SystemClock.sleep(80);
+        }
+        fail(label);
+    }
+
+    private <T extends View> T find(View v, Class<T> type, String label) {
+        if (type.isInstance(v)) {
+            if (label == null) return type.cast(v);
+            CharSequence value = v instanceof EditText ? ((EditText)v).getHint() : ((TextView)v).getText();
+            if (label.contentEquals(value)) return type.cast(v);
+        }
+        if (v instanceof ViewGroup group) for (int i = 0; i < group.getChildCount(); i++) {
+            T match = find(group.getChildAt(i), type, label);
+            if (match != null) return match;
+        }
+        return null;
+    }
+
+    private <T extends View> T view(Class<T> type, String label) {
+        T v = find(screen.getWindow().getDecorView(), type, label);
+        assertNotNull("Missing control: " + label, v);
+        return v;
+    }
+
+    private void tap(String label) { test.runOnMainSync(() -> view(Button.class, label).performClick()); }
+    private void see(String label) { test.runOnMainSync(() -> view(TextView.class, label)); }
+    private void type(String hint, String text) { test.runOnMainSync(() -> view(EditText.class, hint).setText(text)); }
+    private void pause() { SystemClock.sleep(1100); }
+
+    private void javascript(String expression) throws Exception {
+        CountDownLatch done = new CountDownLatch(1);
+        AtomicReference<String> result = new AtomicReference<>();
+        test.runOnMainSync(() -> find(rule.getActivity().getWindow().getDecorView(), WebView.class, null)
+            .evaluateJavascript(expression, value -> { result.set(value); done.countDown(); }));
+        assertTrue(done.await(12, TimeUnit.SECONDS));
+        assertEquals("true", result.get());
+    }
+
+    private void settings() throws Exception {
+        long deadline = SystemClock.elapsedRealtime() + 15_000;
+        for (;;) {
+            try { javascript("typeof window.pocketRequest==='function'"); break; }
+            catch (AssertionError notReady) {
+                if (SystemClock.elapsedRealtime() >= deadline) throw notReady;
+                SystemClock.sleep(150);
+            }
+        }
+        pause();
+        javascript("document.querySelector('#open-chats').click();true");
+        pause();
+        javascript("document.querySelector('[data-action=settings]').click();true");
+        pause();
+        for (String page : List.of("Voice & wake word", "Quick commands")) {
+            javascript("Array.from(document.querySelectorAll('.settings-row-label')).find(n=>n.textContent==='"
+                + page + "').closest('button').click();true");
+            pause();
+        }
+    }
+
+    private void assertIntent(int index, String action, String scheme, String number, String body) {
+        assertEquals(index + 1, attempts.size());
+        Intent sent = attempts.get(index);
+        assertEquals(action, sent.getAction());
+        assertEquals(scheme, sent.getData().getScheme());
+        assertEquals(number, sent.getData().getSchemeSpecificPart());
+        assertEquals(body, sent.getStringExtra("sms_body"));
+        assertEquals(test.getContext().getPackageName(), sent.getComponent().getPackageName());
+        assertEquals(Sink.class.getName(), sent.getComponent().getClassName());
+    }
+
+    private void fixtureWake() throws Exception {
+        // Real model and PCM fixture, not a physical microphone or a speech-recognition claim.
+        byte[] tail = null;
+        try (JarvisDetector detector = new JarvisDetector(context);
+             DataInputStream pcm = new DataInputStream(test.getContext().getAssets().open("hey_jarvis.pcm"))) {
+            JarvisTrigger trigger = new JarvisTrigger(detector, null);
+            short[] frame = new short[1280];
+            for (int i = 0; i < 16; i++) assertNull(trigger.accept(frame, .75f));
+            while (pcm.available() >= 2560 && tail == null) {
+                for (int i = 0; i < frame.length; i++) frame[i] = Short.reverseBytes(pcm.readShort());
+                tail = trigger.accept(frame, .75f);
+            }
+        }
+        assertNotNull(tail);
+        assertEquals(25600, tail.length);
+    }
+
+    private void heard(String... alternatives) {
+        Bundle finals = new Bundle();
+        finals.putStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION, new ArrayList<>(List.of(alternatives)));
+        test.runOnMainSync(() -> fixture.onResults(finals));
+    }
+
+    @Test public void isolatedSettingsToReviewAndInterceptedAndroidIntents() throws Exception {
+        assertEquals("dev.pocket.agent.uipreview", context.getPackageName());
+        assertTrue(CredentialStore.isEmulator());
+        assertEquals("Only on a fresh disposable emulator", InstrumentationRegistry.getArguments().getString("sandbox"), "fresh");
+        assertTrue(new QuickBook(context).read().people().isEmpty());
+        for (String permission : List.of(Manifest.permission.READ_CONTACTS, Manifest.permission.CALL_PHONE,
+                Manifest.permission.SEND_SMS)) assertEquals(PackageManager.PERMISSION_DENIED, context.checkSelfPermission(permission));
+        context.getSharedPreferences("wakeword", 0).edit().putBoolean("enabled", true).apply();
+        context.startForegroundService(new Intent(context, WakeWordService.class));
+        try {
+            until(WakeWordService::isListening, "Original wake mic did not start");
+            Instrumentation.ActivityMonitor opened = test.addMonitor(QuickCommandsActivity.class.getName(), null, false);
+            settings();
+            screen = (QuickCommandsActivity) test.waitForMonitorWithTimeout(opened, 10000);
+            assertNotNull(screen);
+            test.addMonitor(block);
+            assertFalse(WakeWordService.isListening());
+            test.runOnMainSync(() -> {
+                assertTrue(screen.hasWindowFocus());
+                assertTrue((screen.getWindow().getAttributes().flags & WindowManager.LayoutParams.FLAG_SECURE) != 0);
+                // Synthetic demo only. The shipping window remains secure.
+                screen.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
+                screen.handoff = new QuickHandoff() {
+                    @Override String defaultPackage(Context c, QuickCommand.Action action) {
+                        return test.getContext().getPackageName();
+                    }
+                };
+                screen.speechFactory = (c, status, callback) -> fixture = new QuickSpeech(c, status, callback) {
+                    @Override void start(String language, boolean wake) {
+                        status.accept(wake ? "Test fixture · Hey Jarvis" : "Test fixture · reply");
+                    }
+                };
+            });
+
+            pause();
+            tap("Add recipient");
+            type("Name", "Rudrakumar");
+            type("mobile", "+12025550142");
+            type("work", "+12025550143");
+            pause();
+            tap("Save recipient");
+            pause();
+            type(COMMAND, "Call Rudra");
+            pause();
+            tap("Prepare");
+            see("Did you mean Rudrakumar?");
+            pause();
+            tap("Rudrakumar\nmobile · ending 42  /  work · ending 43");
+            pause();
+            tap("work · ending 43");
+            see("Review call");
+            pause();
+            tap("Remember “rudra” for Rudrakumar");
+            see("Open dialer");
+            pause();
+            assertTrue(attempts.isEmpty());
+            test.runOnMainSync(() -> {
+                Button old = view(Button.class, "Open dialer");
+                old.performClick();
+                old.performClick();
+            });
+            assertIntent(0, Intent.ACTION_DIAL, "tel", "+12025550143", null);
+
+            fixtureWake();
+            tap("Wait for Hey Jarvis");
+            pause();
+            test.runOnMainSync(() -> fixture.onPartialResults(new Bundle()));
+            see("Local wake");
+            heard("Hey Jarvis, message Rudra on mobile saying Call Mira when you arrive.");
+            see("Call Mira when you arrive.");
+            see("Review text");
+            pause();
+            tap("Edit message");
+            type("Message", "Call Mira when you arrive. Thanks!");
+            pause();
+            tap("Review draft");
+            pause();
+            tap("Open draft");
+            assertIntent(1, Intent.ACTION_SENDTO, "smsto", "+12025550142", "Call Mira when you arrive. Thanks!");
+            pause();
+
+            tap("Listen now");
+            heard("Call Rudra", "Text Rudra");
+            see("Try one clear call or text command.");
+            tap("Listen now");
+            tap("Cancel");
+            heard("Call Rudra on mobile");
+            see("Quick commands");
+            type(COMMAND, "Call Rudra on mobile");
+            tap("Prepare");
+            see("Open dialer");
+            QuickBook book = new QuickBook(context);
+            QuickCommand.Book before = book.read();
+            QuickCommand.Person old = before.people().get(0);
+            assertTrue(book.replace(before, old, new QuickCommand.Person(old.id(), old.display(), "Rudy",
+                List.of(new QuickCommand.Phone("mobile", "+12025550144")))));
+            tap("Open dialer");
+            see("Review changed or expired. Start again.");
+            assertEquals(2, attempts.size());
+            assertFalse(SubscriptionVoiceService.isActive());
+            assertFalse(VoiceListeningService.isActive());
+            assertFalse(AgentService.isRunning());
+            tap("Close");
+            until(WakeWordService::isListening, "Original wake mic did not resume");
+        } finally {
+            test.removeMonitor(block);
+            WakeWordService.disableImmediately(context);
+            context.stopService(new Intent(context, WakeWordService.class));
+            if (screen != null) test.runOnMainSync(screen::finish);
+            context.getSharedPreferences("quick-recipients", 0).edit().clear().apply();
+        }
+    }
+}
