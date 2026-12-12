@@ -75,6 +75,10 @@ final class AccessibilityProxyBackend implements ControlBackend {
         return mutation?ControlException.Code.RESULT_UNKNOWN:ControlException.Code.NOT_READY;
     }
     private Bundle call(String method,Bundle extras) throws ControlException {
+        if (!"release".equals(method) && !"noteInteraction".equals(method)) {
+            PrivateWindow.check();
+            if (extras.containsKey("snapshotId")) PrivateWindow.verify(extras.getString("snapshotId"));
+        }
         extras.putInt("displayId",displayId);
         boolean mutation="execute".equals(method)||"startActivity".equals(method)||"prepareKeyboardText".equals(method);
         long timeout=switch(method) {
@@ -130,6 +134,7 @@ final class AccessibilityProxyBackend implements ControlBackend {
     void release() {try {call("release",new Bundle());} catch(ControlException ignored) {}}
 
     @Override public ControlBackend.Observation observe(boolean includeImage,int maxImageDimension,int maxNodes) throws ControlException {
+        long epoch = PrivateWindow.check();
         Bundle args=new Bundle();args.putBoolean("includeImage",includeImage);args.putInt("maxImageDimension",maxImageDimension);args.putInt("maxNodes",maxNodes);
         JSONObject data=payload(call("observe",args));JSONArray raw=data.optJSONArray("nodes");List<ControlBackend.Node> nodes=new ArrayList<>();
         if(raw!=null)for(int i=0;i<raw.length();i++) {
@@ -138,9 +143,11 @@ final class AccessibilityProxyBackend implements ControlBackend {
                 node.optInt("left"),node.optInt("top"),node.optInt("right"),node.optInt("bottom"),node.optBoolean("enabled"),node.optBoolean("focused"),node.optBoolean("editable"),
                 node.optBoolean("clickable"),node.optBoolean("longClickable"),node.optBoolean("scrollable")));
         }
-        return new ControlBackend.Observation(data.optString("snapshotId"),data.optLong("capturedAtMs"),data.optString("packageName"),data.optInt("windowId"),
+        ControlBackend.Observation result = new ControlBackend.Observation(data.optString("snapshotId"),data.optLong("capturedAtMs"),data.optString("packageName"),data.optInt("windowId"),
             data.optInt("coordinateWidth"),data.optInt("coordinateHeight"),data.optBoolean("interactive"),data.optBoolean("locked"),nodes,data.optBoolean("nodesTruncated"),
             image(data),data.optString("imageMime",null),data.optInt("imageWidth"),data.optInt("imageHeight"));
+        PrivateWindow.observed(epoch, result.snapshotId());
+        return result;
     }
     @Override public ControlBackend.Result execute(ControlBackend.Action action) throws ControlException {
         Bundle out=call("execute",action(action));return new ControlBackend.Result(out.getString("status"),out.getString("message"));

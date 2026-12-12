@@ -77,6 +77,8 @@ public class QuickCommandTest {
         check(choice("The second one", List.of("Rudra", "Mira")) == 1);
         check(choice("The second one", List.of("Rudra")) == -1);
         check(choice("Rudra", List.of("Rudra", "Rudra")) == -1);
+        check(choice("one", List.of("Mira", "One")) == -1);
+        check(choice("second", List.of("Second", "Mira")) == -1);
         check(choice("work", List.of("mobile", "work")) == 1);
         for (String unsafe : List.of("*123#", "112", "2025550142,7","0000;9999999",
                 "2025550142&body=abc", "2025550142+12025550143", "+0123456789", "tel:5551234",

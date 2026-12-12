@@ -35,6 +35,8 @@ import static dev.pocket.control.ControlException.Code.*;
 
 /** Fresh Android-only driver. Invoke public methods on a worker, never the main thread. */
 public final class AndroidScreenBackend implements ControlBackend {
+    // Check again in the accessibility process in case an IPC request was already in flight.
+    public static final String PRIVATE_TITLE = "Pocket Agent · Private commands";
     private final AccessibilityService service;
     private final int displayId;
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -117,10 +119,16 @@ public final class AndroidScreenBackend implements ControlBackend {
         }
         return null;
     }
-    private AccessibilityNodeInfo freshRoot() {
+    private AccessibilityNodeInfo freshRoot() throws ControlException {
         if (android.os.Build.VERSION.SDK_INT>=33) service.clearCache();
         SparseArray<List<AccessibilityWindowInfo>> all=service.getWindowsOnAllDisplays();
         List<AccessibilityWindowInfo> windows=all==null?null:all.get(displayId);
+        if (windows != null) for (AccessibilityWindowInfo w : windows) {
+            if (PRIVATE_TITLE.equals(text(w.getTitle()))) {
+                noteInteraction(android.os.SystemClock.uptimeMillis());
+                throw new ControlException(ACTION_REJECTED, "Private Pocket window");
+            }
+        }
         AccessibilityNodeInfo root=windowRoot(windows,true,false,0);
         if(root==null)root=windowRoot(windows,false,true,0);
         if(root==null)root=windowRoot(windows,false,false,AccessibilityWindowInfo.TYPE_APPLICATION);

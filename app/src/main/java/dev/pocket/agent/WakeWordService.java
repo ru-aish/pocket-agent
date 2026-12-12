@@ -30,6 +30,8 @@ public final class WakeWordService extends Service {
     static final String ACTION_DISABLE = "dev.pocket.agent.WAKE_DISABLE";
     static final String EXTRA_WAKE_PREROLL = "dev.pocket.agent.WAKE_PREROLL";
     private static final java.util.concurrent.atomic.AtomicInteger localMicOwners = new java.util.concurrent.atomic.AtomicInteger();
+    private static final String EXTRA_VOICE_EPOCH = "dev.pocket.agent.VOICE_EPOCH";
+    private static volatile String voiceEpoch = java.util.UUID.randomUUID().toString();
     private static final int NOTIFICATION = 41;
     private static final String CHANNEL = "wakeword";
     private static volatile WakeWordService running;
@@ -88,12 +90,22 @@ public final class WakeWordService extends Service {
         if (service != null) { service.transitioning = false; service.resume(); }
     }
 
+    // All service starts and local claims are serialized on Android's main looper. Invalidate
+    // queued starts on both edges, including requests delayed until after a private screen closes.
+    static Intent remoteRequest(Intent intent) { return intent.putExtra(EXTRA_VOICE_EPOCH, voiceEpoch); }
+    static boolean acceptsRemote(Context context, Intent intent) {
+        return localMicOwners.get() == 0 && voiceEpoch.equals(intent.getStringExtra(EXTRA_VOICE_EPOCH))
+            && (!intent.hasExtra(EXTRA_WAKE_PREROLL) || enabled(context));
+    }
+
     static void pauseForLocalMic() {
         localMicOwners.incrementAndGet();
+        voiceEpoch = java.util.UUID.randomUUID().toString();
         pauseForConversation();
     }
 
     static void resumeAfterLocalMic() {
+        voiceEpoch = java.util.UUID.randomUUID().toString();
         if (localMicOwners.updateAndGet(n -> Math.max(0, n - 1)) > 0) return;
         WakeWordService service = running;
         if (service != null) { service.transitioning = false; service.resume(); }

@@ -1977,7 +1977,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
         }
         try {
             if (!new VoiceCredentialStore(this).configured()) { voiceKeySettings(); return; }
-            startForegroundService(new Intent(this, VoiceListeningService.class).setAction(VoiceListeningService.ACTION_START));
+            startForegroundService(SubscriptionVoiceSettings.wakeIntent(this));
         } catch (RuntimeException unavailable) { toast("Unable to start voice. Check your voice key and microphone permission."); }
     }
     private void enableWakeWord() {

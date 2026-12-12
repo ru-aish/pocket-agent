@@ -27,11 +27,11 @@ final class VoiceAnnouncement {
     }
 
     static Intent intent(Context context, VoiceAnnouncement request) {
-        return new Intent(context, VoiceListeningService.class)
+        return WakeWordService.remoteRequest(new Intent(context, VoiceListeningService.class)
             .setAction(VoiceListeningService.ACTION_ANNOUNCE)
             .putExtra("id", request.id)
             .putExtra("message", request.message)
-            .putExtra("listenAfter", request.listenAfter);
+            .putExtra("listenAfter", request.listenAfter));
     }
 
     static VoiceAnnouncement fromIntent(Intent intent) {

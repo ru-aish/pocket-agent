@@ -19,6 +19,9 @@ import android.widget.TextView;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
 import androidx.test.rule.ActivityTestRule;
+import dev.pocket.control.ControlBackend;
+import dev.pocket.control.ControlException;
+import org.json.JSONObject;
 import java.io.DataInputStream;
 import java.util.ArrayList;
 import java.util.List;
@@ -153,6 +156,40 @@ public class QuickCommandsDeviceTest {
         assertEquals(25600, tail.length);
     }
 
+    private void localMicTests() throws Exception {
+        // Exercise the production AudioRecord wait path, with an emulator mic and no speech service.
+        CountDownLatch recording = new CountDownLatch(1);
+        QuickSpeech real = new QuickSpeech(context, status -> recording.countDown(), ignored -> fail("Recorder failed"));
+        test.runOnMainSync(() -> real.waitForWake(() -> fail("Unexpected wake")));
+        assertTrue("Local mic did not start", recording.await(10, TimeUnit.SECONDS));
+        assertFalse(WakeWordService.isListening());
+        test.runOnMainSync(real::close);
+
+        // Force close() to run after the worker queues release but before the main looper can run it.
+        test.runOnMainSync(() -> {
+            QuickSpeech queued = new QuickSpeech(context, ignored -> {}, ignored -> fail("Stale result")) {
+                @Override boolean detect() { return false; }
+            };
+            Thread worker = queued.waitForWake(() -> fail("Stale ready"));
+            try { worker.join(1000); } catch (InterruptedException interrupted) { throw new AssertionError(interrupted); }
+            assertFalse(worker.isAlive());
+            queued.close();
+        });
+        test.waitForIdleSync();
+        // A leaked extra lease will prevent the original wake mic restarting after close, checked below.
+    }
+
+    private void rejectAutomation() throws Exception {
+        AccessibilityProxyBackend screenTools = new AccessibilityProxyBackend(context, 0);
+        try { screenTools.observe(false, 512, 50); fail("Read private window"); }
+        catch (ControlException denied) { assertEquals(ControlException.Code.ACTION_REJECTED, denied.code); }
+        try {
+            screenTools.execute(new ControlBackend.Action(ControlBackend.Kind.TAP, "fixture", 100, 100,
+                null, null, 100, null, false, null, null, null));
+            fail("Tapped private window");
+        } catch (ControlException denied) { assertEquals(ControlException.Code.ACTION_REJECTED, denied.code); }
+    }
+
     private void heard(String... alternatives) {
         Bundle finals = new Bundle();
         finals.putStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION, new ArrayList<>(List.of(alternatives)));
@@ -170,6 +207,14 @@ public class QuickCommandsDeviceTest {
         context.startForegroundService(new Intent(context, WakeWordService.class));
         try {
             until(WakeWordService::isListening, "Original wake mic did not start");
+            Intent queuedWake = SubscriptionVoiceSettings.wakeIntent(context)
+                .putExtra(WakeWordService.EXTRA_WAKE_PREROLL, new byte[25600]);
+            Intent queuedSubscription = SubscriptionVoiceSettings.conversationIntent(context);
+            Intent queuedAnnouncement = VoiceAnnouncement.intent(context, VoiceAnnouncement.fromEvent(new JSONObject()
+                .put("id", java.util.UUID.randomUUID().toString()).put("message", "Fixture").put("listenAfter", true)));
+            assertTrue(WakeWordService.acceptsRemote(context, queuedWake));
+            long beforePrivate = PrivateWindow.check();
+            PrivateWindow.observed(beforePrivate, "fixture");
             Instrumentation.ActivityMonitor opened = test.addMonitor(QuickCommandsActivity.class.getName(), null, false);
             settings();
             screen = (QuickCommandsActivity) test.waitForMonitorWithTimeout(opened, 10000);
@@ -177,6 +222,20 @@ public class QuickCommandsDeviceTest {
             until(screen::hasWindowFocus, "Quick commands did not gain focus");
             test.addMonitor(block);
             assertFalse(WakeWordService.isListening());
+            rejectAutomation();
+            assertFalse(WakeWordService.acceptsRemote(context, SubscriptionVoiceSettings.wakeIntent(context)));
+            for (Intent request : List.of(queuedWake, queuedSubscription, queuedAnnouncement)) {
+                assertFalse(WakeWordService.acceptsRemote(context, request));
+                context.startService(request);
+            }
+            test.waitForIdleSync();
+            until(() -> !VoiceListeningService.isRunning() && !SubscriptionVoiceService.isRunning(),
+                "Remote service was not rejected");
+            assertFalse(AgentService.isRunning());
+            assertNull(QuickBook.canonical("2025550142", ""));
+            assertNull(QuickBook.canonical("2025550142", "ZZ"));
+            assertEquals("+12025550142", QuickBook.canonical("202-555-0142", "US"));
+            assertEquals("+12025550142", QuickBook.canonical("+1 (202) 555-0142", ""));
             test.runOnMainSync(() -> {
                 assertTrue(screen.hasWindowFocus());
                 assertTrue((screen.getWindow().getAttributes().flags & WindowManager.LayoutParams.FLAG_SECURE) != 0);
@@ -188,9 +247,11 @@ public class QuickCommandsDeviceTest {
                     }
                 };
                 screen.speechFactory = (c, status, callback) -> fixture = new QuickSpeech(c, status, callback) {
-                    @Override void start(String language, boolean wake) {
-                        status.accept(wake ? "Test fixture · Hey Jarvis" : "Test fixture · reply");
+                    @Override boolean detect() throws Exception {
+                        fixtureWake();
+                        return true;
                     }
+                    @Override void start(String language) { status.accept("Test fixture · speech alternatives"); }
                 };
             });
 
@@ -223,12 +284,18 @@ public class QuickCommandsDeviceTest {
             });
             assertIntent(0, Intent.ACTION_DIAL, "tel", "+12025550143", null);
 
-            fixtureWake();
             tap("Wait for Hey Jarvis");
+            until(() -> {
+                AtomicReference<Button> ready = new AtomicReference<>();
+                test.runOnMainSync(() -> ready.set(find(screen.getWindow().getDecorView(), Button.class, "Speak command")));
+                return ready.get() != null;
+            }, "PCM fixture did not trigger the local prompt");
+            pause();
+            tap("Speak command");
             pause();
             test.runOnMainSync(() -> fixture.onPartialResults(new Bundle()));
-            see("Local wake");
-            heard("Hey Jarvis, message Rudra on mobile saying Call Mira when you arrive.");
+            see("Local speech");
+            heard("Message Rudra on mobile saying Call Mira when you arrive.");
             see("Call Mira when you arrive.");
             see("Review text");
             pause();
@@ -284,6 +351,7 @@ public class QuickCommandsDeviceTest {
             see("No supported default app. Check Android settings.");
             test.runOnMainSync(() -> screen.handoff = normal);
 
+            localMicTests();
             // Cover and reopen the real activity. A review cannot survive losing the foreground.
             type(COMMAND, "Call Rudy");
             tap("Prepare");
@@ -305,6 +373,14 @@ public class QuickCommandsDeviceTest {
             assertFalse(AgentService.isRunning());
             tap("Close");
             until(WakeWordService::isListening, "Original wake mic did not resume");
+            until(() -> {
+                try { PrivateWindow.check(); return true; } catch (ControlException busy) { return false; }
+            }, "Private window did not release");
+            try { PrivateWindow.verify("fixture"); fail("Reused stale snapshot"); }
+            catch (ControlException stale) { assertEquals(ControlException.Code.STALE_OBSERVATION, stale.code); }
+            assertFalse(WakeWordService.acceptsRemote(context, queuedWake));
+            assertFalse(WakeWordService.acceptsRemote(context, queuedAnnouncement));
+            assertTrue(WakeWordService.acceptsRemote(context, SubscriptionVoiceSettings.wakeIntent(context)));
         } finally {
             test.removeMonitor(block);
             WakeWordService.disableImmediately(context);

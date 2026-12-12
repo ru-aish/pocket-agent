@@ -4,6 +4,8 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.net.Uri;
+import android.telephony.PhoneNumberUtils;
+import java.util.Locale;
 import android.provider.ContactsContract;
 import android.provider.ContactsContract.CommonDataKinds.Phone;
 import java.util.ArrayList;
@@ -24,6 +26,17 @@ final class QuickBook {
         prefs = context.getSharedPreferences("quick-recipients", Context.MODE_PRIVATE);
     }
 
+    // Never infer a dialing region from the UI language, device locale or current network.
+    static String canonical(String raw, String region) {
+        String clean = QuickCommand.number(raw);
+        if (clean == null) return null;
+        String iso = region.trim().toUpperCase(Locale.ROOT);
+        if (clean.startsWith("+")) iso = "ZZ";
+        else if (!List.of(Locale.getISOCountries()).contains(iso)) return null;
+        String e164 = PhoneNumberUtils.formatNumberToE164(clean, iso);
+        return e164 != null && e164.equals(QuickCommand.number(e164)) ? e164 : null;
+    }
+
     Book read() {
         try {
             String raw = prefs.getString("book", null);
@@ -36,7 +49,7 @@ final class QuickBook {
                 ArrayList<QuickCommand.Phone> numbers = new ArrayList<>();
                 for (String label : LABELS) if (item.has(label)) {
                     String value = item.getString(label);
-                    if (!value.equals(QuickCommand.number(value))) return null;
+                    if (!value.equals(canonical(value, ""))) return null;
                     numbers.add(new QuickCommand.Phone(label, value));
                 }
                 entries.add(new Person(item.getString("id"), item.getString("name"),

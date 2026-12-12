@@ -164,7 +164,11 @@ record QuickCommand(Action action, String name, String label, String body) {
             case "third", "the third one", "three", "3" -> 2;
             default -> -1;
         };
-        if (ordinal >= 0) return ordinal < labels.size() ? ordinal : -1;
+        if (ordinal >= 0) {
+            // “One” could be a name. Never privilege list order over a competing literal reading.
+            for (String label : labels) if (value.equals(key(label))) return -1;
+            return ordinal < labels.size() ? ordinal : -1;
+        }
         int result = -1;
         for (int i = 0; i < labels.size(); i++) if (value.equals(key(labels.get(i)))) {
             if (result != -1) return -1;

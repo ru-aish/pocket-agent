@@ -35,7 +35,7 @@ public final class QuickCommandsActivity extends Activity {
     QuickHandoff handoff = new QuickHandoff();
     QuickSpeech.Factory speechFactory = QuickSpeech::new;
     private QuickSpeech speech;
-    private boolean resumed, sensitive;
+    private boolean resumed, sensitive, ownsMic;
     private Person picked;
     private String notice;
     private int language;
@@ -47,14 +47,26 @@ public final class QuickCommandsActivity extends Activity {
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
+        setTitle(dev.pocket.android.AndroidScreenBackend.PRIVATE_TITLE);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         store = new QuickBook(this);
         ui = new QuickScreen(this, this::interactive);
     }
 
+    @Override protected void onStart() {
+        super.onStart();
+        PrivateWindow.enter();
+    }
+
+    @Override protected void onStop() {
+        PrivateWindow.leave();
+        super.onStop();
+    }
+
     @Override protected void onResume() {
         super.onResume();
-        WakeWordService.pauseForLocalMic();
+        ownsMic = !VoiceListeningService.isRunning() && !SubscriptionVoiceService.isRunning();
+        if (ownsMic) WakeWordService.pauseForLocalMic();
         resumed = true;
         Person imported = picked;
         picked = null;
@@ -68,7 +80,8 @@ public final class QuickCommandsActivity extends Activity {
         resumed = false;
         clear();
         ui.clear();
-        WakeWordService.resumeAfterLocalMic();
+        if (ownsMic) WakeWordService.resumeAfterLocalMic();
+        ownsMic = false;
         super.onPause();
     }
 
@@ -103,6 +116,11 @@ public final class QuickCommandsActivity extends Activity {
     private void home(String message) {
         clear();
         ui.title("Quick commands");
+        if (!ownsMic || VoiceListeningService.isActive() || SubscriptionVoiceService.isActive()) {
+            ui.detail("End your current voice conversation before using Quick commands.");
+            ui.button("Close", true, this::finish);
+            return;
+        }
         if (message != null && !message.isEmpty()) ui.detail(message);
         ui.note("Only on this screen. Normal wake listening pauses here. Nothing is called or sent automatically.");
         book = store.read();
@@ -117,7 +135,7 @@ public final class QuickCommandsActivity extends Activity {
             ui.button("Prepare", true, () -> command(List.of(value(input)), false));
             ui.button("Listen now", false, () -> speak(false, results -> command(results, false)));
             ui.button("Wait for Hey Jarvis", false, () -> speak(true, results -> command(results, true)));
-            ui.note("Say “Call Alex on work” or “Message Alex saying I’m here”. Wake waits 30 seconds, then records five seconds.");
+            ui.note("Say “Call Alex on work” or “Message Alex saying I’m here”. Wake waits 30 seconds. Pause after “Hey Jarvis”, then tap Speak command or type.");
             ui.button("Speech · " + NAMES[language], false, () -> {
                 language = (language + 1) % LANGUAGES.length;
                 home();
@@ -158,7 +176,8 @@ public final class QuickCommandsActivity extends Activity {
             field.setInputType(InputType.TYPE_CLASS_PHONE);
             numbers.add(field);
         }
-        TextView help = ui.note("Use a full number, including country code where possible.");
+        EditText region = ui.field("Region for local numbers (e.g. IN)", "", false);
+        TextView help = ui.note("Include + and the country code, or enter a two-letter region above.");
         ui.button("Save recipient", true, () -> {
             String display = value(name).trim(), shortcut = value(alias).trim();
             if (!validName(display) || (!shortcut.isEmpty() && !validName(shortcut))) {
@@ -169,8 +188,8 @@ public final class QuickCommandsActivity extends Activity {
             for (int i = 0; i < numbers.size(); i++) {
                 String raw = value(numbers.get(i)).trim();
                 if (raw.isEmpty()) continue;
-                String digits = number(raw);
-                if (digits == null) { help.setText("Use 7–15 digits, optionally starting with +."); return; }
+                String digits = QuickBook.canonical(raw, value(region));
+                if (digits == null) { help.setText("Use a valid international number or specify its region."); return; }
                 slots.add(new Phone(QuickBook.LABELS.get(i), digits));
             }
             if (slots.isEmpty()) { help.setText("Enter a phone number."); return; }
@@ -208,7 +227,7 @@ public final class QuickCommandsActivity extends Activity {
             return;
         }
         ui.title(wake ? "Local wake" : "Local speech");
-        TextView status = ui.detail("Checking offline speech…");
+        TextView status = ui.detail(wake ? "Starting wake detector…" : "Checking offline speech…");
         ui.note(NAMES[language] + " · No cloud fallback");
         cancel();
         speech = speechFactory.create(this, status::setText, results -> {
@@ -218,7 +237,17 @@ public final class QuickCommandsActivity extends Activity {
                 home("No verified offline result. Type instead or check the installed speech language.");
             } else callback.accept(results);
         });
-        speech.start(LANGUAGES[language], wake);
+        if (!wake) { speech.start(LANGUAGES[language]); return; }
+        speech.waitForWake(() -> {
+            speech = null;
+            if (!interactive() || !mic()) { home("Wake cancelled."); return; }
+            ui.title("Heard Hey Jarvis");
+            ui.note("Tap to speak, or type a command. Only the next turn is recognized.");
+            ui.button("Speak command", true, () -> speak(false, callback));
+            EditText commandText = ui.field("Type a command", "", true);
+            ui.button("Prepare", false, () -> command(List.of(value(commandText)), false));
+            cancel();
+        });
     }
 
     private boolean mic() {

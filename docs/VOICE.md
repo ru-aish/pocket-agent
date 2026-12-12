@@ -7,13 +7,17 @@ Hey Jarvis listener. Closing it restores that listener if it was already enabled
 There is no background or lock-screen quick mode. End any live voice conversation first.
 
 1. Add a recipient manually or pick **one phone row** and save its local copy.
-   You can keep a mobile, work and home number together. Saved recipients are
+   You can keep a mobile, work and home number together. Use an international
+   number or give an explicit region (for example IN) for a national number.
+   Numbers are stored in E.164 form so equivalent formats collide. Recipients are
    private to the app, excluded from Android backup and not synced. Edit the copy
    when a contact changes. **Saved recipients** also lets you edit or delete a shortcut.
 2. Type a command, tap **Listen now**, or tap **Wait for Hey Jarvis** for one
-   30-second wake window. Wait for the prompt, then say “Hey Jarvis, call Rudra”.
-   The same local detector keeps 800 ms of audio before the trigger and captures
-   five seconds after it. Audio stays in memory. On Android 13+, speech uses only
+   30-second wake window. Say “Hey Jarvis” and pause. At the prompt, tap
+   **Speak command** and say “Call Rudra”, or type it. This is a two-step wake.
+   The wake recorder releases the mic and discards its pre-roll before the command.
+   Android can ignore an external audio source, so continuous wake-and-command
+   dictation is intentionally unsupported. On Android 13+, speech uses only
    an installed [on-device recognizer](https://developer.android.com/reference/android/speech/SpeechRecognizer)
    for the selected language. If unavailable or uncertain, type instead.
 3. Resolve any suggestions or number choices. “Call Rudra” can suggest
@@ -30,6 +34,11 @@ Examples: “Please phone Alex on work”, “Rudra ko message bhejo”, “ર�
 after “saying” is one literal draft. A reply like “the second one” applies only to
 the visible list. Conflicting final speech alternatives, unsupported channels, raw
 numbers and shared endpoints stop the flow. Speech never launches another app.
+
+Queued assistant starts and announcements cannot acquire the mic during a
+local session or replay after it closes. Pocket's own screen tools pause while
+this private window is visible, and prior snapshot IDs expire. This doesn't
+disable third-party accessibility services or revoke already running shell jobs.
 
 The **Quick commands · offline emulator** workflow tests the JVM grammar and
 review gate, then an isolated debug APK via Settings on API 35. It uses a recorded
