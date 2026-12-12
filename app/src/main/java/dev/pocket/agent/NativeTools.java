@@ -294,7 +294,8 @@ final class NativeTools implements AutoCloseable {
         catch (ControlException denied) {
             // Ordinary stop polls stdout too. Keep only cancellation available in private mode.
             if (!"stop".equals(args.getString("action"))) throw denied;
-            String id = args.getString("session_id");
+            String id = args.optString("session_id", "");
+            if (!ShellTerminal.validSessionId(id)) throw new ControlException(INVALID_ARGUMENT, "Invalid session_id");
             JSONObject receipt = terminal.call(Json.obj("action", "stop_only", "session_id", id));
             if (!receipt.has("stop_requested")) return Json.failure("RESULT_UNKNOWN", "Could not confirm shell cancellation");
             return Json.obj("session_id", id, "stop_requested", receipt.getBoolean("stop_requested"),

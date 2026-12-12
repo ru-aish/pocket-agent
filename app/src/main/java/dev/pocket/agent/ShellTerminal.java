@@ -55,8 +55,11 @@ final class ShellTerminal {
         receipt.setDaemon(true);receipt.start();
         JSONObject result=poll(id,0);result.put("working_directory",cwd.getAbsolutePath());return result;
     }
+    static boolean validSessionId(String id) {
+        return id != null && id.matches("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}");
+    }
     private File job(String id) {
-        if(!id.matches("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"))throw new IllegalArgumentException("Invalid session_id");
+        if(!validSessionId(id))throw new IllegalArgumentException("Invalid session_id");
         File job=new File(home,"sessions/"+id);if(!job.isDirectory())throw new IllegalArgumentException("Session not found; inspect existing files before repeating a command");return job;
     }
     JSONObject poll(String id,long offset) throws Exception {

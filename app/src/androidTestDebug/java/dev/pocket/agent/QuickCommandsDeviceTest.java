@@ -212,11 +212,18 @@ public class QuickCommandsDeviceTest {
                 fail("Allowed private shell action: " + action);
             } catch (ControlException denied) { assertEquals(ControlException.Code.ACTION_REJECTED, denied.code); }
         }
-        JSONObject receipt = NativeTools.shell(Json.obj("action", "stop", "session_id", "fixture", "offset", 0),
+        for (JSONObject invalid : List.of(Json.obj("action", "stop"), Json.obj("action", "stop", "session_id", "bad"))) {
+            try {
+                NativeTools.shell(invalid, request -> { throw new AssertionError("Attempted malformed stop"); });
+                fail("Accepted missing or invalid session_id");
+            } catch (ControlException denied) { assertEquals(ControlException.Code.INVALID_ARGUMENT, denied.code); }
+        }
+        String jobId = java.util.UUID.randomUUID().toString();
+        JSONObject receipt = NativeTools.shell(Json.obj("action", "stop", "session_id", jobId, "offset", 0),
             request -> {
                 assertEquals(2, request.length());
                 assertEquals("stop_only", request.getString("action"));
-                assertEquals("fixture", request.getString("session_id"));
+                assertEquals(jobId, request.getString("session_id"));
                 return Json.obj("stop_requested", true, "output", "must not return", "path", "must not return");
             });
         assertTrue(receipt.getBoolean("stop_requested"));
