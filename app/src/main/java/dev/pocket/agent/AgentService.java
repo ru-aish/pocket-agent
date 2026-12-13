@@ -53,14 +53,23 @@ public final class AgentService extends Service {
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent == null) return START_NOT_STICKY;
         if (ACTION_STOP.equals(intent.getAction())) {
+            if (stopping) return START_NOT_STICKY;
             stopping = true;
             VoiceConversationInvitation.cancel(this, "runtime_stopped");
             AutonomyStore.requestEnabled(this,false,error->Log.w("PocketAgent","Could not persist automation pause",error));
-            if(host!=null)host.dispatch(Json.obj("action","stop_all"));
             WakeWordService.disableImmediately(this);
             stopService(new Intent(this, VoiceListeningService.class));
             stopService(new Intent(this, SubscriptionVoiceService.class));
-            stopSelf(); return START_NOT_STICKY;
+            // Tear down audio synchronously, but keep the runtime lease until
+            // even a cold start (possibly awaiting the previous owner) sees Stop.
+            Runnable finish = () -> { if (instance == this) stopSelf(); };
+            main.postDelayed(finish, 15_000);
+            startup.thenCompose(ignored -> host.dispatch(Json.obj("action","stop_all")))
+                .whenComplete((ignored, failure) -> {
+                    main.removeCallbacks(finish);
+                    main.post(finish);
+                });
+            return START_NOT_STICKY;
         }
         if (stopping) return START_NOT_STICKY;
         if (ACTION_START.equals(intent.getAction()) && host != null && host.terminalFailure()) {
@@ -74,7 +83,10 @@ public final class AgentService extends Service {
                 if(host!=null&&host.terminalFailure())startup=host.recover();
                 JSONObject command = new JSONObject(value == null ? "{}" : value);
                 String voiceSessionId = command.optString("voiceSessionId", "");
-                startup.thenCompose(ignored -> host.dispatch(command)).whenComplete((response, failure) -> {
+                startup.thenCompose(ignored -> {
+                    if (stopping) throw new java.util.concurrent.CancellationException();
+                    return host.dispatch(command);
+                }).whenComplete((response, failure) -> {
                     if (failure == null && response != null && response.optBoolean("ok")) return;
                     try {
                         JSONObject event = new JSONObject().put("type", voiceSessionId.isEmpty() ? "error" : "voice_error")
@@ -115,7 +127,11 @@ public final class AgentService extends Service {
             try { command.put("wakeOrigin", true); }
             catch (org.json.JSONException invalid) { turn.end("Unable to submit speech"); return; }
             service.host.dispatch(command).whenComplete((reply, error) -> {
-                if (error != null || reply == null || !reply.optBoolean("ok"))
+                if (error == null && reply != null && "wake_paused".equals(reply.optString("code"))) {
+                    service.main.post(() -> {
+                        if (turn.active()) turn.end("Pocket is paused. Send a message in chat to resume.");
+                    });
+                } else if (error != null || reply == null || !reply.optBoolean("ok"))
                     service.publish(Json.obj("type", "voice_error",
                         "sessionId", command.optString("voiceSessionId")));
             });

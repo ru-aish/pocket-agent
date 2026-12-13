@@ -62,6 +62,61 @@ test('automatic voice speaks through Pi with no tools and restores manual access
  await until(()=>bridge.tools.some(t=>t.name==='phone_capabilities'));
 });
 
+test('a clean idle runtime close allows a fresh wake after restart without replaying speech',async()=>{
+ const bridge=new Bridge(),first=new PocketRuntime(bridge);
+ const send={action:'send',inputSource:'voice',text:'Hello again',wakeOrigin:true,voiceSessionId:'aaaaaaaa-1111-4111-8111-111111111111'};
+ command(first,send);
+ await until(()=>bridge.events.some(e=>e.sessionId===send.voiceSessionId&&e.type==='voice_end')&&!first.busy);
+ await (first as any).prepareShutdown();
+ assert.ok(bridge.events.some(e=>e.type==='shutdown_ready'&&e.clean));
+ assert.equal(bridge.state.mainPaused,false);
+ const next=new PocketRuntime(bridge);
+ assert.equal((next as any).inbox.length,0);
+ const id='bbbbbbbb-1111-4111-8111-111111111111';
+ command(next,{...send,voiceSessionId:id});
+ await until(()=>bridge.events.some(e=>e.sessionId===id&&e.type==='voice_end'));
+ assert.deepEqual(bridge.events.filter(e=>e.type==='voice_end').map(e=>e.sessionId),[send.voiceSessionId,id]);
+ assert.deepEqual(bridge.tools,[]);
+});
+
+test('idle shutdown preserves an explicit stop and never reopens pending or interrupted work',async()=>{
+ for(const mode of ['stop','pending','interrupted'] as const){
+   const bridge=new Bridge();
+   if(mode==='interrupted')bridge.state={busy:true,inbox:[]};
+   const before=new PocketRuntime(bridge),internal=before as any;
+   if(mode==='stop')command(before,{action:'stop_all'});
+   if(mode==='pending')internal.inbox.push({type:'user',text:'pending old message'});
+   if(mode==='interrupted'){
+     assert.equal(before.mainInterrupted,true);
+     assert.equal(bridge.state.mainInterrupted,true);
+     const again=new PocketRuntime(bridge);
+     assert.equal(again.mainInterrupted,true);
+     const wake={action:'send',inputSource:'voice',text:'blocked',wakeOrigin:true,voiceSessionId:'cccccccc-1111-4111-8111-111111111111'};
+     assert.equal(JSON.parse(again.dispatch(JSON.stringify(wake))).code,'wake_paused');
+   }
+   await internal.prepareShutdown();
+   assert.equal(bridge.state.mainPaused,true,mode);
+   const after=new PocketRuntime(bridge);
+   const send={action:'send',inputSource:'voice',text:'Hello again',wakeOrigin:true,voiceSessionId:'aaaaaaaa-1111-4111-8111-111111111111'};
+   assert.equal(JSON.parse(after.dispatch(JSON.stringify(send))).code,'wake_paused',mode);
+   assert.equal(after.state().mainPaused,true);
+   assert.ok(!bridge.events.some(e=>e.type==='voice_end'));
+ }
+});
+
+test('restored queue drain does not acknowledge a prior interruption for hands-free voice',async()=>{
+ const bridge=new Bridge();
+ bridge.state={busy:true,inbox:[{type:'user',text:'already queued',inputSource:'typed'}]};
+ const runtime=new PocketRuntime(bridge);
+ await until(()=>runtime.state().mainTurns===1&&!runtime.busy);
+ const wake={action:'send',inputSource:'voice',text:'Hello',wakeOrigin:true,voiceSessionId:'cccccccc-1111-4111-8111-111111111111'};
+ assert.equal(JSON.parse(runtime.dispatch(JSON.stringify(wake))).code,'wake_paused');
+ command(runtime,{action:'send',text:'I am back'});
+ await until(()=>runtime.state().mainTurns===2&&!runtime.busy);
+ command(runtime,wake);
+ await until(()=>bridge.events.some(e=>e.type==='voice_end'&&e.sessionId===wake.voiceSessionId));
+});
+
 test('a wake cannot queue behind an unrelated job or reopen after process death',async()=>{
  const bridge=new Bridge(),runtime=new PocketRuntime(bridge);
  const voice={action:'send',inputSource:'voice',text:'Hello',wakeOrigin:true,voiceSessionId:'11111111-2222-4333-8444-555555555555'};

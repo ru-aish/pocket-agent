@@ -175,6 +175,12 @@ public final class WakeHandoffDeviceTest {
             });
             test.assertReply(inst);
             waitUntil(() -> test.current == null);
+            // Recreate an idle service, not the explicit Stop all action. The new
+            // runtime waits for the old owner's durable shutdown checkpoint.
+            assertTrue(app.stopService(new Intent(app, AgentService.class)));
+            waitUntil(() -> !AgentService.isRunning() && RuntimeOwner.peekHost() == null);
+            activity.startForegroundService(new Intent(activity, AgentService.class).setAction(AgentService.ACTION_START));
+            waitUntil(AgentService::isRunning);
             // Also exercise foreground-runtime delivery with the Activity in the
             // background on clean CI. The actual listener requires a private pack.
             inst.runOnMainSync(() -> assertTrue(activity.moveTaskToBack(true)));

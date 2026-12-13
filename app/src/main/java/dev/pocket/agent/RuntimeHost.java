@@ -182,8 +182,11 @@ public final class RuntimeHost implements AutoCloseable {
     public CompletableFuture<JSONObject> dispatch(JSONObject command) {
         CompletableFuture<JSONObject> result = track(new CompletableFuture<>());
         final String serialized = command.toString();
+        // A queued stop can race the final lease release. Honor it before the
+        // FIFO shutdown drain even when close() fences ordinary dispatch.
+        final boolean queuedStop = !closing && "stop_all".equals(command.optString("action"));
         boolean accepted=handler.post(() -> {
-            if (closed || closing || runtime == null) {
+            if (closed || (closing && !queuedStop) || runtime == null) {
                 result.completeExceptionally(new IllegalStateException(terminalRuntimeFailure
                     ?"Runtime recovery is exhausted; restart Pocket Agent to retry":"Runtime is not running")); return;
             }
