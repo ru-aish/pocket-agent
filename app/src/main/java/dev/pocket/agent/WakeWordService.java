@@ -10,6 +10,7 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.media.AudioFormat;
@@ -26,10 +27,12 @@ import java.util.Set;
 
 /**
  * Opt-in, non-sticky local listener. Main thread owns lifecycle and UI; the worker owns the
- * detector and PCM. Neither the capture loop nor its callback can start a voice provider.
+ * detector and PCM. Only an explicitly armed session may hand an event (never audio)
+ * to a provider, after the old recorder has released the microphone.
  */
-public final class WakeWordService extends Service {
+public final class WakeWordService extends Service implements WakeTurn.Host {
     private static final String ACTION_ENABLE = "dev.pocket.agent.WAKE_ENABLE";
+    private static final String ACTION_END_TURN = "dev.pocket.agent.WAKE_TURN_END";
     private static final String ACTION_DISABLE = "dev.pocket.agent.WAKE_DISABLE";
     private static final int NOTIFICATION = 41;
     private static final String CHANNEL = "wakeword";
@@ -45,16 +48,88 @@ public final class WakeWordService extends Service {
     private static volatile WakeWordService running;
     private static volatile String status = "Off";
     private static long generation;
+    private WakeRoute automatic;
+    private WakeTurn turn;
+    private String recipient;
+    private boolean settling;
+    private final Runnable rearm = () -> { settling = false; listen(); };
+
+    private final SharedPreferences.OnSharedPreferenceChangeListener routeChange = (prefs, key) -> {
+        if (running != this || automatic == null) return;
+        if ("secret".equals(key) || WakeRoute.selected(this) != automatic ||
+                !recipient.equals(automatic.recipient(this)))
+            fail("Voice or provider changed. Enable Hey Jarvis again.");
+    };
+
+    static boolean busy() { return running != null && running.turn != null; }
+
+    static void stopTurn() {
+        if (busy()) running.turn.end(null);
+    }
+
+    static WakeTurn claim(Service owner, Intent intent, Runnable stop) {
+        WakeTurn pending = running == null ? null : running.turn;
+        if (pending == null || !otherMics.isEmpty() || !pending.claim(owner, intent, stop)) return null;
+        pauseFor(owner); // Do not rearm while Android is still destroying this child.
+        return pending;
+    }
+
+    @Override public boolean permits(WakeTurn candidate) {
+        return running == this && turn == candidate && !settling && permitted()
+            && automatic != null && automatic == WakeRoute.selected(this);
+    }
+
+    private java.util.function.BiFunction<Context, WakeTurn, WakeDictation> dictation = WakeDictation::new;
+    @Override public WakeDictation newDictation(WakeTurn candidate) { return dictation.apply(this, candidate); }
+
+    @Override public boolean startLive(WakeRoute route, String nonce) {
+        Intent intent = route == WakeRoute.CODEX
+            ? SubscriptionVoiceSettings.conversationIntent(this)
+            : SubscriptionVoiceSettings.assistantIntent(this);
+        return startService(intent.putExtra(WakeTurn.EXTRA, nonce)) != null;
+    }
+
+    @Override public void turnStatus(WakeTurn candidate, String message) {
+        if (running == this && turn == candidate) show(message);
+    }
+
+    @Override public void settled(WakeTurn candidate, String reason) {
+        if (turn != candidate) return;
+        turn = null;
+        if (running != this) return;
+        settling = true;
+        show(reason == null ? "Returning to local listening" : reason);
+        // Do not hear the speaker tail as another wake. Other owners must also
+        // release (including delayed native WebRTC disposal) before listen().
+        if (running == this) main.postDelayed(rearm, reason == null ? 600 : 2500);
+    }
 
     // Only the app's foreground opt-in path may issue a fresh, one-use enable request.
     static long request() { return ++generation; }
 
     static boolean start(Context context, long token) {
-        if (token == 0 || token != generation) return false;
+        return start(context, token, null);
+    }
+
+    static boolean start(Context context, long token, WakeRoute route) {
+        if (token == 0 || token != generation || running != null) return false;
+        if (route != null) {
+            String reason = route.unavailable(context);
+            if (reason != null || AgentService.isStopping()) {
+                Toast.makeText(context, reason == null ? "Pocket is stopping" : reason, Toast.LENGTH_LONG).show();
+                return false;
+            }
+            // Start the ordinary runtime only from the user's visible opt-in,
+            // never try to create a new foreground service at detection time.
+            if (!AgentService.isRunning())
+                context.startForegroundService(new Intent(context, AgentService.class)
+                    .setAction(AgentService.ACTION_START));
+        }
         // Called only from the visible opt-in Activity. Promote synchronously in onStartCommand.
         // A withdrawn request must be free to exit without Android's foreground-start timeout.
         context.startService(new Intent(context, WakeWordService.class)
-            .setAction(ACTION_ENABLE).putExtra("request", ++generation));
+            .setAction(ACTION_ENABLE).putExtra("request", ++generation)
+            .putExtra("route", route == null ? "" : route.name()));
         return true;
     }
 
@@ -70,7 +145,7 @@ public final class WakeWordService extends Service {
     static void pauseFor(Object owner) {
         if (otherMics.add(owner) && running != null) {
             running.retire();
-            running.show(PAUSED);
+            if (running.turn == null && !running.settling) running.show(PAUSED);
         }
     }
 
@@ -127,7 +202,10 @@ public final class WakeWordService extends Service {
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
-        if (ACTION_DISABLE.equals(action)) {
+        if (ACTION_END_TURN.equals(action)) {
+            if (running != this) stopSelf(startId);
+            else if (turn != null && turn.identifier().equals(intent.getIdentifier())) stopTurn();
+        } else if (ACTION_DISABLE.equals(action)) {
             disableImmediately(this);
         } else if (!ACTION_ENABLE.equals(action) || intent.getLongExtra("request", -1) != generation) {
             if (running != this) stopSelf(startId);
@@ -137,7 +215,24 @@ public final class WakeWordService extends Service {
             else if (!WakeWordSettings.candidatePresent(this)) fail(WakeWordSettings.UNAVAILABLE);
             else if (running != this) {
                 try {
-                    startForeground(NOTIFICATION, notification(STARTING), ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+                    String selected = intent.getStringExtra("route");
+                    automatic = selected == null || selected.isEmpty() ? null : WakeRoute.valueOf(selected);
+                    if (automatic != null && automatic != WakeRoute.selected(this)) {
+                        fail("Voice mode changed. Enable Hey Jarvis again.");
+                        return START_NOT_STICKY;
+                    }
+                    int types = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+                    if (automatic != null) {
+                        recipient = automatic.recipient(this);
+                        if (recipient == null) { fail("Check your voice and AI connections."); return START_NOT_STICKY; }
+                        types |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK;
+                        getSharedPreferences("provider-secrets", 0).registerOnSharedPreferenceChangeListener(routeChange);
+                        if (automatic.voicePrefs() != null) getSharedPreferences(automatic.voicePrefs(), 0)
+                            .registerOnSharedPreferenceChangeListener(routeChange);
+                        getSharedPreferences("pocket-ui", 0).registerOnSharedPreferenceChangeListener(routeChange);
+                        getSharedPreferences("voice_stt", 0).registerOnSharedPreferenceChangeListener(routeChange);
+                    }
+                    startForeground(NOTIFICATION, notification(STARTING), types);
                     sound = new WakeAcknowledgementSound(this);
                     running = this;
                     listen();
@@ -154,13 +249,20 @@ public final class WakeWordService extends Service {
             PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         PendingIntent stop = PendingIntent.getService(this, 41, new Intent(this, WakeWordService.class)
             .setAction(ACTION_DISABLE), PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-        return new Notification.Builder(this, CHANNEL)
+        Notification.Builder note = new Notification.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentTitle("Pocket Agent · Spring (Phase 115)")
             .setContentText(description).setContentIntent(open)
             .setDeleteIntent(stop).setLocalOnly(true).setOngoing(true).setOnlyAlertOnce(true)
             .setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
-            .addAction(new Notification.Action.Builder(null, "Stop listening", stop).build()).build();
+            .addAction(new Notification.Action.Builder(null, "Stop listening", stop).build());
+        if (turn != null) {
+            PendingIntent end = PendingIntent.getService(this, 42, new Intent(this, WakeWordService.class)
+                .setAction(ACTION_END_TURN).setIdentifier(turn.identifier()), PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            note.addAction(new Notification.Action.Builder(null,
+                automatic == WakeRoute.CODEX ? "Disconnect voice" : "End request", end).build());
+        }
+        return note.setStyle(new Notification.BigTextStyle().bigText(description)).build();
     }
 
     private void show(String description) {
@@ -171,7 +273,7 @@ public final class WakeWordService extends Service {
     }
 
     private void listen() {
-        if (running != this || worker != null) return;
+        if (running != this || worker != null || turn != null || settling) return;
         if (!otherMics.isEmpty()) { show(PAUSED); return; }
         show(STARTING);
         if (running != this) return;
@@ -218,14 +320,18 @@ public final class WakeWordService extends Service {
                 AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, Math.max(4096, size));
             if (record.getState() != AudioRecord.STATE_INITIALIZED || !acquire(session, record))
                 throw new IllegalStateException("Microphone unavailable");
-            main.post(() -> { if (worker == session) show(LISTENING); });
+            main.post(() -> { if (worker == session) show(automatic == null
+                ? LISTENING + " · Sound only" : "Auto voice armed · " + automatic.label); });
             while (worker == session) {
                 int n = record.read(block, 0, block.length, AudioRecord.READ_BLOCKING);
                 if (n <= 0) throw new IllegalStateException("Audio input interrupted");
                 if (worker != session) break;
                 boolean detected = detector.accept(block, n);
                 Arrays.fill(block, (short) 0);
-                if (detected) main.post(() -> acknowledge(session));
+                if (detected) {
+                    main.post(() -> acknowledge(session));
+                    if (automatic != null) break;
+                }
             }
         } catch (IOException invalid) {
             main.post(() -> { if (worker == session) fail("Spring model is missing or invalid."); });
@@ -242,6 +348,36 @@ public final class WakeWordService extends Service {
 
     private void acknowledge(Thread session) {
         if (worker != session || running != this) return;
+        if (automatic != null) {
+            if (turn != null || settling || !otherMics.isEmpty()) return;
+            retire();
+            if (!permitted() || automatic.unavailable(this) != null ||
+                    !recipient.equals(automatic.recipient(this))) {
+                fail("Voice settings or permission changed. Enable Hey Jarvis again.");
+                return;
+            }
+            if (VoiceListeningService.isRunning() || SubscriptionVoiceService.isActive()) {
+                show(PAUSED);
+                main.postDelayed(rearm, 500);
+                return;
+            }
+            WakeTurn next = new WakeTurn(this, automatic);
+            turn = next;
+            show("Hey Jarvis detected · preparing voice");
+            if (!next.active()) return;
+            boolean cue = sound != null && sound.play();
+            // stop() unblocks read but does not imply release(). Cross the same
+            // monitor as capture's finally, without ever blocking the main looper.
+            new Thread(() -> {
+                synchronized (captureSlot) { /* detector and AudioRecord are gone */ }
+                main.postDelayed(() -> {
+                    if (turn != next) return;
+                    if (!otherMics.isEmpty()) next.end("Microphone busy");
+                    else next.released();
+                }, cue ? 250 : 0); // 220 ms cue must not reach the command VAD.
+            }, "Spring-handoff").start();
+            return;
+        }
         show(DETECTED);
         if (sound != null) sound.play();
         main.removeCallbacks(restore);
@@ -260,6 +396,14 @@ public final class WakeWordService extends Service {
             running = null;
             publish("Off");
         }
+        if (turn != null) turn.end(null);
+        main.removeCallbacks(rearm);
+        settling = false;
+        getSharedPreferences("provider-secrets", 0).unregisterOnSharedPreferenceChangeListener(routeChange);
+        if (automatic != null && automatic.voicePrefs() != null)
+            getSharedPreferences(automatic.voicePrefs(), 0).unregisterOnSharedPreferenceChangeListener(routeChange);
+        getSharedPreferences("pocket-ui", 0).unregisterOnSharedPreferenceChangeListener(routeChange);
+        getSharedPreferences("voice_stt", 0).unregisterOnSharedPreferenceChangeListener(routeChange);
         if (sound != null) { sound.close(); sound = null; }
         stopForeground(STOP_FOREGROUND_REMOVE);
     }

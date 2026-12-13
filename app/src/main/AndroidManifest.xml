@@ -51,7 +51,7 @@
         </service>
         <service android:name=".PocketVoiceSessionService" android:exported="true"
             android:permission="android.permission.BIND_VOICE_INTERACTION" />
-        <service android:name=".WakeWordService" android:exported="false" android:foregroundServiceType="microphone" />
+        <service android:name=".WakeWordService" android:exported="false" android:foregroundServiceType="microphone|mediaPlayback" />
         <service android:name=".VoiceListeningService" android:exported="false"
             android:foregroundServiceType="microphone|mediaPlayback" />
         <service android:name=".SubscriptionVoiceService" android:exported="false"

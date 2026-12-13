@@ -93,6 +93,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
     private String pendingVoiceInvitation;
     private String systemDictation;
     private long pendingWake;
+    private WakeRoute pendingRoute;
     private volatile boolean wakeAvailable;
     private final Runnable wakeChanged = () -> {
         if (pocketUi != null) pocketUi.event("wake", json("enabled", WakeWordService.enabled(),
@@ -162,7 +163,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
         root.addView(voiceConversation);
         voiceConversationStatus = text("Codex voice is off");
         root.addView(voiceConversationStatus);
-        Button voiceControl = button("Stop assistant listening", () -> stopService(new Intent(this, VoiceListeningService.class)));
+        Button voiceControl = button("Stop assistant listening", () -> { WakeWordService.stopTurn(); stopService(new Intent(this, VoiceListeningService.class)); });
         voiceControl.setBackgroundColor(android.graphics.Color.TRANSPARENT); root.addView(voiceControl);
         buildNativeShell(root, transcriptFrame);
         if (saved != null) input.setText(saved.getString("composeDraft", ""));
@@ -196,6 +197,8 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
         if (saved != null) {
             systemDictation = saved.getString("systemDictation");
             pendingWake = saved.getLong("pendingWake");
+            String route = saved.getString("pendingWakeRoute");
+            pendingRoute = route == null ? null : WakeRoute.valueOf(route);
         }
         root.post(() -> handleVoiceInvitation(getIntent()));
     }
@@ -209,6 +212,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
         saved.putString("voiceInvitation", pendingVoiceInvitation);
         saved.putString("systemDictation", systemDictation);
         saved.putLong("pendingWake", pendingWake);
+        if (pendingRoute != null) saved.putString("pendingWakeRoute", pendingRoute.name());
         if (input != null) saved.putString("composeDraft", input.getText().toString());
     }
     private void handleVoiceInvitation(Intent intent) {
@@ -263,6 +267,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
         if (!SubscriptionVoiceService.sendTyped(text)) command(json("action", "send", "text", text));
     }
     private void toggleVoiceConversation() {
+        if (WakeWordService.busy()) { WakeWordService.stopTurn(); return; }
         if (SubscriptionVoiceService.isActive()) {
             stopService(new Intent(this, SubscriptionVoiceService.class));
             return;
@@ -297,6 +302,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
             .setNegativeButton("Close", null).show();
     }
     private void startVoiceConversation() {
+        if (WakeWordService.busy()) { toast("Finish the Hey Jarvis request first"); return; }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             voiceConversationStatus.setText("Allow microphone access to start a voice conversation");
             if (pendingVoiceInvitation != null) VoiceConversationInvitation.decline(this, pendingVoiceInvitation);
@@ -459,7 +465,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
         new AlertDialog.Builder(this).setTitle("Start a new main thread?")
             .setMessage("The main chat will start fresh. Saved worker tasks and their histories stay available for debugging and follow-up.")
             .setNegativeButton("Cancel", null).setPositiveButton("Start new thread", (dialog, which) -> {
-                VoiceConversationInvitation.cancel(this, "thread_changed");
+                WakeWordService.stopTurn(); VoiceConversationInvitation.cancel(this, "thread_changed");
                 stopService(new Intent(this, SubscriptionVoiceService.class));
                 if (AgentService.isRunning()) command(json("action", "new_main"));
                 else { state = store.requestFreshMain(); render(); toast("New main thread ready"); }
@@ -831,7 +837,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
         TextView greeting = text("What can I help with?"); greeting.setTextSize(22); greeting.setGravity(Gravity.CENTER); greeting.setPadding(0, dp(24), 0, dp(12)); welcome.addView(greeting);
         TextView help = activityMeta("Ask a question or give Pocket a task."); help.setGravity(Gravity.CENTER); welcome.addView(help);
         conversationFrame.addView(welcome, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER)); welcomeView = welcome;
-        voicePanel = column(); voicePanel.setPadding(dp(12), dp(8), dp(12), dp(8)); voicePanel.setBackground(surface(R.color.pocket_surface, 14)); voicePanel.addView(voiceConversation); voicePanel.addView(voiceConversationStatus); voicePanel.addView(button("Close voice", () -> { stopService(new Intent(this, SubscriptionVoiceService.class)); voicePanel.setVisibility(View.GONE); })); voicePanel.setVisibility(View.GONE); root.addView(voicePanel);
+        voicePanel = column(); voicePanel.setPadding(dp(12), dp(8), dp(12), dp(8)); voicePanel.setBackground(surface(R.color.pocket_surface, 14)); voicePanel.addView(voiceConversation); voicePanel.addView(voiceConversationStatus); voicePanel.addView(button("Close voice", () -> { WakeWordService.stopTurn(); stopService(new Intent(this, SubscriptionVoiceService.class)); voicePanel.setVisibility(View.GONE); })); voicePanel.setVisibility(View.GONE); root.addView(voicePanel);
         LinearLayout composer = column(); composer.setPadding(dp(12), dp(12), dp(12), dp(8)); composer.setBackground(surface(R.color.pocket_surface, 16)); input.setHint("What’s on your mind?"); composer.addView(input, new LinearLayout.LayoutParams(-1, -2));
         LinearLayout actions = row(); actions.setGravity(Gravity.CENTER_VERTICAL); providerLabel = button("Pocket Agent", this::settings); providerLabel.setBackgroundColor(android.graphics.Color.TRANSPARENT); actions.addView(providerLabel, new LinearLayout.LayoutParams(0, dp(48), 1));
         View mic = iconControl("mic", "Voice input; hold for voice modes", this::startDictation); mic.setOnLongClickListener(view -> { showVoiceChoices(); return true; }); actions.addView(mic);
@@ -923,7 +929,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
                 String threadId=body.optString("threadId");if(!threadId.matches("[a-f0-9-]{36}"))throw new IllegalArgumentException("Invalid chat");
                 if(body.optBoolean("deleted")){
                     JSONArray tasks=state.optJSONArray("tasks");if(tasks!=null)for(int i=0;i<tasks.length();i++){JSONObject task=tasks.optJSONObject(i);if(task!=null&&threadId.equals(task.optString("mainThreadId"))&&java.util.List.of("running","queued","waiting").contains(task.optString("status")))throw new IllegalStateException("Stop this chat's active work before deleting it");}
-                    if(threadId.equals(state.optString("mainThreadId"))){if(activeWork())throw new IllegalStateException("Stop active work before deleting this chat");VoiceConversationInvitation.cancel(this,"thread_changed");stopService(new Intent(this,SubscriptionVoiceService.class));command(json("action","new_main"));finishChatDeletion(threadId,reply,android.os.SystemClock.elapsedRealtime()+20000);return;}
+                    if(threadId.equals(state.optString("mainThreadId"))){if(activeWork())throw new IllegalStateException("Stop active work before deleting this chat");WakeWordService.stopTurn(); VoiceConversationInvitation.cancel(this, "thread_changed");stopService(new Intent(this,SubscriptionVoiceService.class));command(json("action","new_main"));finishChatDeletion(threadId,reply,android.os.SystemClock.elapsedRealtime()+20000);return;}
                 }
                 android.content.SharedPreferences.Editor metadata=getSharedPreferences("conversation-ui",0).edit();
                 if(body.has("pinned"))metadata.putBoolean(threadId+".pinned",body.optBoolean("pinned"));
@@ -944,9 +950,9 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
                 }catch(Exception failure){reply.complete(null,"Conversation naming is unavailable");}});return;
             }
             case "/native/archive" -> { historyQueries.submit(()->{try(StateStore history=new StateStore(getApplicationContext())){reply.complete(history.readConversation(body.optString("threadId"),body.optInt("offset")),null);}catch(Exception failure){reply.complete(null,"Could not read saved conversation");}});return; }
-            case "/native/open-chat" -> {String threadId=body.optString("threadId");if(!threadId.matches("[a-f0-9-]{36}"))throw new IllegalArgumentException("Invalid chat");if(state.optBoolean("busy"))throw new IllegalStateException("Stop the current response before switching chats");String id="open-"+System.nanoTime();webRequests.put(id,(value,error)->{if(error!=null){reply.complete(null,error);return;}try{reply.complete(webSnapshot(),null);}catch(Exception failure){reply.complete(null,"Could not load the opened chat");}});VoiceConversationInvitation.cancel(this,"thread_changed");stopService(new Intent(this,SubscriptionVoiceService.class));command(json("action","open_main","threadId",threadId,"requestId",id));pocketUi.view.postDelayed(()->{PocketWebUi.Reply pending=webRequests.remove(id);if(pending!=null)pending.complete(null,"Could not open this chat. Try again.");},20000);return;}
+            case "/native/open-chat" -> {String threadId=body.optString("threadId");if(!threadId.matches("[a-f0-9-]{36}"))throw new IllegalArgumentException("Invalid chat");if(state.optBoolean("busy"))throw new IllegalStateException("Stop the current response before switching chats");String id="open-"+System.nanoTime();webRequests.put(id,(value,error)->{if(error!=null){reply.complete(null,error);return;}try{reply.complete(webSnapshot(),null);}catch(Exception failure){reply.complete(null,"Could not load the opened chat");}});WakeWordService.stopTurn(); VoiceConversationInvitation.cancel(this, "thread_changed");stopService(new Intent(this,SubscriptionVoiceService.class));command(json("action","open_main","threadId",threadId,"requestId",id));pocketUi.view.postDelayed(()->{PocketWebUi.Reply pending=webRequests.remove(id);if(pending!=null)pending.complete(null,"Could not open this chat. Try again.");},20000);return;}
             case "/native/send" -> { String text=body.optString("text").trim();if(text.isEmpty()||text.length()>12000)throw new IllegalArgumentException("Enter a message of 12000 characters or fewer");sendMainMessage(text); }
-            case "/native/new" -> { if(state.optBoolean("busy"))throw new IllegalStateException("Stop the current response before starting a new chat");VoiceConversationInvitation.cancel(this,"thread_changed");stopService(new Intent(this,SubscriptionVoiceService.class));command(json("action","new_main")); }
+            case "/native/new" -> { if(state.optBoolean("busy"))throw new IllegalStateException("Stop the current response before starting a new chat");WakeWordService.stopTurn(); VoiceConversationInvitation.cancel(this, "thread_changed");stopService(new Intent(this,SubscriptionVoiceService.class));command(json("action","new_main")); }
             case "/native/stop" -> command(json("action","stop_main"));
             case "/native/minimize" -> moveTaskToBack(true);
             case "/native/theme" -> {
@@ -1008,7 +1014,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
             case "/native/dictation" -> {String engine=getSharedPreferences("pocket-ui",0).getString("voiceEngine","system");startDictation(engine.equals("codex")?"system":engine);}
             case "/native/live-voice" -> {if(credentials.getVoiceCodex().optString("accessToken").isEmpty())throw new IllegalStateException("Connect a ChatGPT voice account in Voice settings");toggleVoiceConversation();}
             case "/native/voice/finish" -> {if(groqCapture!=null)groqCapture.finish();}
-            case "/native/voice/stop" -> {if(groqCapture!=null){groqCapture.close();groqCapture=null;}pocketUi.event("voice",json("active",false,"message",""));stopService(new Intent(this,SubscriptionVoiceService.class));stopService(new Intent(this,VoiceListeningService.class));}
+            case "/native/voice/stop" -> {WakeWordService.stopTurn();if(groqCapture!=null){groqCapture.close();groqCapture=null;}pocketUi.event("voice",json("active",false,"message",""));stopService(new Intent(this,SubscriptionVoiceService.class));stopService(new Intent(this,VoiceListeningService.class));}
             case "/native/voice/disconnect-account" -> {
                 if(activeWork())throw new IllegalStateException("Stop active work before disconnecting voice");
                 Runnable disconnect=()->{
@@ -1089,7 +1095,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
             switch (which) {
                 case 0 -> newMainThread(); case 1 -> copyConversation(); case 2 -> searchHistory(); case 3 -> command(json("action", "stop_main"));
                 case 4 -> { WakeWordService.disableImmediately(this); AutonomyStore.requestEnabled(this, false, error -> runOnUiThread(() -> toast("Could not pause automation"))); RuntimeHost runtime = RuntimeOwner.peekHost(); if (runtime != null) runtime.dispatch(json("action", "stop_all")); if (AgentService.isRunning()) startService(new Intent(this, AgentService.class).setAction(AgentService.ACTION_STOP)); }
-                case 5 -> stopService(new Intent(this, VoiceListeningService.class)); case 6 -> showVoiceChoices(); default -> { }
+                case 5 -> { WakeWordService.stopTurn(); stopService(new Intent(this, VoiceListeningService.class)); } case 6 -> showVoiceChoices(); default -> { }
             }
         }).setNegativeButton("Close", null).show();
     }
@@ -1534,7 +1540,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
         }));
         String lastVoiceFailure = SubscriptionVoiceFailureStore.lastStatus(this);
         if (!lastVoiceFailure.isEmpty()) panel.addView(text(lastVoiceFailure));
-        panel.addView(text("Voice conversation uses a protected ChatGPT voice login. The assistant button uses the existing voice system and Deepgram key. Hey Jarvis is local only."));
+        panel.addView(text("Voice conversation uses a protected ChatGPT voice login. The assistant button uses the existing voice system and Deepgram key. Hey Jarvis detection is local. Automatic voice requires separate consent."));
         panel.addView(text("Speech-to-text mode"));
         Spinner sttMode = new Spinner(this);
         String[] sttModeNames = {
@@ -1948,6 +1954,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
     }
     private void startDictation(String engine) {
         if (engine.equals("codex")) { voicePanel.setVisibility(View.VISIBLE); toggleVoiceConversation(); return; }
+        if (WakeWordService.busy()) { toast("Finish the Hey Jarvis request first"); return; }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             pendingDictationEngine=engine;
             requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 110); return;
@@ -1990,16 +1997,22 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
 
     private void enableWakeWord() {
         if (!wakeAvailable) { toast(WakeWordSettings.UNAVAILABLE); return; }
+        if (WakeWordService.enabled()) { toast("Disable Hey Jarvis first to change modes."); return; }
         long request = WakeWordService.request();
-        new AlertDialog.Builder(this).setTitle("Enable Hey Jarvis (Spring)?")
-            .setMessage(WakeWordSettings.PRIVACY + " This experimental detector can misfire. "
-                + "You can stop it from the notification.")
+        WakeRoute route = WakeRoute.selected(this);
+        AlertDialog.Builder consent = new AlertDialog.Builder(this).setTitle("After “Hey Jarvis”…")
+            .setMessage(WakeWordSettings.PRIVACY + (route == null ? "" :
+                "\n\nStart voice automatically\n" + route.disclosure()))
             .setNegativeButton("Cancel", null)
-            .setPositiveButton("Enable", (dialog, which) -> requestWakePermissions(request)).show();
+            .setNeutralButton("Sound only", (dialog, which) -> requestWakePermissions(request, null));
+        if (route != null)
+            consent.setPositiveButton("Start voice", (dialog, which) -> requestWakePermissions(request, route));
+        consent.show();
     }
 
-    private void requestWakePermissions(long request) {
+    private void requestWakePermissions(long request, WakeRoute route) {
         pendingWake = request;
+        pendingRoute = route;
         java.util.ArrayList<String> needed = new java.util.ArrayList<>();
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
             needed.add(Manifest.permission.RECORD_AUDIO);
@@ -2013,7 +2026,9 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
     private void startLocalWake() {
         long token = pendingWake;
         pendingWake = 0;
-        try { WakeWordService.start(this, token); }
+        WakeRoute route = pendingRoute;
+        pendingRoute = null;
+        try { WakeWordService.start(this, token, route); }
         catch (RuntimeException denied) { toast("Android denied background listening"); }
     }
 

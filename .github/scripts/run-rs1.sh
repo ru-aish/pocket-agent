@@ -23,7 +23,7 @@ finish() {
 trap finish EXIT
 classes=dev.pocket.agent.NativeUiDeviceTest#localWakeRequiresProvisioningAndExplicitConsent
 classes+=,dev.pocket.agent.JarvisDetectorDeviceTest,dev.pocket.agent.JarvisWakeLifecycleDeviceTest
-classes+=,dev.pocket.agent.WakeWordSettingsDeviceTest
+classes+=,dev.pocket.agent.WakeWordSettingsDeviceTest,dev.pocket.agent.WakeHandoffDeviceTest
 device shell am instrument -w -r -e class "$classes" \
   "$app.test/androidx.test.runner.AndroidJUnitRunner" | tee rs1-evidence/result.txt
 grep -Eq 'OK \([1-9][0-9]* tests?\)' rs1-evidence/result.txt

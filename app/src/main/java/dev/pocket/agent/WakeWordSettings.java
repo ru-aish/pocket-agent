@@ -10,9 +10,9 @@ import java.io.IOException;
 /** Research pack is provisioned privately after install. No download, asset fallback or release flag. */
 final class WakeWordSettings {
     static final String UNAVAILABLE = "Spring (Phase 115) is unavailable. This build has no local model.";
-    static final String PRIVACY = "Listen for “Hey Jarvis” in the background. Audio stays in memory "
-        + "on this phone. Anyone nearby can trigger the phrase. A match only plays a sound and updates the notification. "
-        + "Start voice separately to use your selected speech provider.";
+    static final String PRIVACY = "Background wake detection stays on this phone. Stop anytime from the "
+        + "notification. Sound only plays a cue without starting voice. Start voice captures new audio "
+        + "after a match, even in the background.";
     private static final String AUDIO_SOURCE_KEY = "audio_source";
 
     static File pack(Context context) {

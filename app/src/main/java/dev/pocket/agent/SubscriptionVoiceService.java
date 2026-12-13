@@ -47,6 +47,12 @@ public final class SubscriptionVoiceService extends Service implements AgentServ
     private final Runnable initialCaptureTimeout = () -> finishInitialCapture(null);
     private Runnable microphoneStartTimeout;
     private boolean started;
+    private WakeTurn wakeTurn;
+    private void cancelWake() {
+        started = false;
+        lifecycle.close();
+        stopSelf();
+    }
     private String startupPhase = "startup";
     private static volatile boolean active;
     private static SubscriptionVoiceService instance;
@@ -54,6 +60,7 @@ public final class SubscriptionVoiceService extends Service implements AgentServ
     interface Observer { void onVoiceState(boolean active, String status); }
     private static final java.util.Set<Observer> observers = new java.util.concurrent.CopyOnWriteArraySet<>();
     static boolean isActive() { return active; }
+    static boolean automatic() { return active && instance != null && instance.wakeTurn != null; }
     static void observe(Observer observer) {
         observers.add(observer);
         observer.onVoiceState(active, voiceStatus);
@@ -61,7 +68,7 @@ public final class SubscriptionVoiceService extends Service implements AgentServ
     static void unobserve(Observer observer) { observers.remove(observer); }
     static boolean sendTyped(String text) {
         SubscriptionVoiceService current = instance;
-        return active && current != null && current.lifecycle.typed(text);
+        return active && current != null && current.wakeTurn == null && current.lifecycle.typed(text);
     }
     private void publishVoiceState(String status) {
         voiceStatus = status;
@@ -91,7 +98,10 @@ public final class SubscriptionVoiceService extends Service implements AgentServ
             });
         }
         @Override public void onDelegation(long epoch, String id, String text) {
-            main.post(() -> { if (started) lifecycle.delegated(epoch, id, text); });
+            main.post(() -> {
+                if (started && (wakeTurn == null || (wakeTurn.active() && !lifecycle.initialCaptureActive())))
+                    lifecycle.delegated(epoch, id, text);
+            });
         }
         @Override public void onAnnouncementAccepted(long epoch, String id) {
             main.post(() -> { if (started) lifecycle.announcementAccepted(epoch, id); });
@@ -171,40 +181,13 @@ public final class SubscriptionVoiceService extends Service implements AgentServ
                     lifecycle.failed(epoch, "Microphone permission is required for subscription voice");
                     return;
                 }
-                startupPhase = "authentication";
-                SubscriptionVoiceFailureStore.phase(SubscriptionVoiceService.this, startupPhase);
-                notifyStatus("Authorizing Codex voice");
-                // Token refresh can require HTTPS and must never block Android's main thread.
-                credentialWorker.execute(() -> {
-                    SubscriptionVoiceCredentials.Token token = null;
-                    boolean networkFailure = false;
-                    try {
-                        token = SubscriptionVoiceCredentials.load(getApplicationContext());
-                    } catch (java.io.IOException unavailable) {
-                        networkFailure = true;
-                    } catch (Exception rejected) {
-                        // OAuth errors can include secret-bearing response metadata.
-                    }
-                    final SubscriptionVoiceCredentials.Token ready = token;
-                    final boolean retryable = networkFailure;
-                    main.post(() -> {
-                        if (!started || lifecycle == null || !lifecycle.connecting(epoch))
-                            return;
-                        if (ready == null) {
-                            lifecycle.failed(epoch, retryable
-                                    ? "Voice connection unavailable"
-                                    : "ChatGPT voice sign-in required");
-                            return;
-                        }
-                        startupPhase = "webrtc";
-                        SubscriptionVoiceFailureStore.phase(SubscriptionVoiceService.this, startupPhase);
-                        notifyStatus("Connecting Codex voice audio");
-                        try { transport.connect(epoch, ready.access, ready.account); }
-                        catch (RuntimeException invalid) {
-                            lifecycle.failed(epoch, "Unable to initialize native voice audio");
-                        }
-                    });
-                });
+                if (wakeTurn != null && (!wakeTurn.active() || !lifecycle.initialCaptureActive())) {
+                    lifecycle.close();
+                    return;
+                }
+                // Automatic calls wait for an actual first command. Even initial
+                // WebRTC setup can include private chat context.
+                if (wakeTurn == null) connectVoice(epoch);
             }
             @Override public void close(long epoch) {
                 stopInitialCapture();
@@ -254,6 +237,43 @@ public final class SubscriptionVoiceService extends Service implements AgentServ
         AgentService.observe(this);
     }
 
+    private void connectVoice(long epoch) {
+        startupPhase = "authentication";
+        SubscriptionVoiceFailureStore.phase(SubscriptionVoiceService.this, startupPhase);
+        notifyStatus("Authorizing Codex voice");
+        // Token refresh can require HTTPS and must never block Android's main thread.
+        credentialWorker.execute(() -> {
+            SubscriptionVoiceCredentials.Token token = null;
+            boolean networkFailure = false;
+            try {
+                token = SubscriptionVoiceCredentials.load(getApplicationContext());
+            } catch (java.io.IOException unavailable) {
+                networkFailure = true;
+            } catch (Exception rejected) {
+                // OAuth errors can include secret-bearing response metadata.
+            }
+            final SubscriptionVoiceCredentials.Token ready = token;
+            final boolean retryable = networkFailure;
+            main.post(() -> {
+                if (!started || lifecycle == null || !lifecycle.connecting(epoch))
+                    return;
+                if (ready == null) {
+                    lifecycle.failed(epoch, retryable
+                            ? "Voice connection unavailable"
+                            : "ChatGPT voice sign-in required");
+                    return;
+                }
+                startupPhase = "webrtc";
+                SubscriptionVoiceFailureStore.phase(SubscriptionVoiceService.this, startupPhase);
+                notifyStatus("Connecting Codex voice audio");
+                try { transport.connect(epoch, ready.access, ready.account); }
+                catch (RuntimeException invalid) {
+                    lifecycle.failed(epoch, "Unable to initialize native voice audio");
+                }
+            });
+        });
+    }
+
     private boolean startInitialCaptureForWake(long epoch) {
         stopInitialCapture();
         if (!AndroidDefaultSpeechRecognizer.supported(this)) {
@@ -293,7 +313,7 @@ public final class SubscriptionVoiceService extends Service implements AgentServ
             showInitialCaptureFallback();
             return false;
         }
-        main.postDelayed(initialCaptureTimeout, 60_000);
+        main.postDelayed(initialCaptureTimeout, wakeTurn == null ? 60_000 : 15_000);
         return true;
     }
 
@@ -303,8 +323,13 @@ public final class SubscriptionVoiceService extends Service implements AgentServ
         stopInitialCapture();
         if (!started || lifecycle == null || lifecycle.epoch() != epoch) return;
         if (text != null && !text.trim().isEmpty()) {
+            if (wakeTurn != null && !wakeTurn.active()) { wakeTurn.end(null); return; }
             lifecycle.initialCaptured(epoch, text);
+            if (wakeTurn != null && wakeTurn.active() && lifecycle.connecting(epoch))
+                connectVoice(epoch);
         } else {
+            // A false wake or silence must never turn into an open live call.
+            if (wakeTurn != null) { wakeTurn.end("No first request heard"); return; }
             // Never execute an incomplete partial transcript as a full command.
             showInitialCaptureFallback();
             lifecycle.initialCaptureUnavailable(epoch);
@@ -312,6 +337,7 @@ public final class SubscriptionVoiceService extends Service implements AgentServ
     }
 
     private void showInitialCaptureFallback() {
+        if (wakeTurn != null) return;
         android.widget.Toast.makeText(this,
             "First transcript unavailable · speak after the voice-ready cue",
             android.widget.Toast.LENGTH_LONG).show();
@@ -346,6 +372,7 @@ public final class SubscriptionVoiceService extends Service implements AgentServ
     }
 
     private void sendPi(JSONObject command) {
+        if (wakeTurn != null) { AgentService.submitWake(wakeTurn, command); return; }
         try {
             startService(new Intent(this, AgentService.class)
                 .setAction(AgentService.ACTION_COMMAND).putExtra("command", command.toString()));
@@ -370,7 +397,8 @@ public final class SubscriptionVoiceService extends Service implements AgentServ
 
     private void notifyStatus(String message) {
         publishVoiceState(message);
-        getSystemService(NotificationManager.class).notify(NOTIFICATION_ID, notification(message));
+        if (wakeTurn != null) wakeTurn.status(message);
+        else getSystemService(NotificationManager.class).notify(NOTIFICATION_ID, notification(message));
     }
 
     private void notifyFailure(String reason) {
@@ -394,6 +422,14 @@ public final class SubscriptionVoiceService extends Service implements AgentServ
             if (lifecycle.state() == SubscriptionVoiceLifecycle.State.CLOSED) stopSelf(startId);
             return START_NOT_STICKY;
         }
+        if (intent.hasExtra(WakeTurn.EXTRA)) {
+            if (active) return START_NOT_STICKY;
+            wakeTurn = WakeWordService.claim(this, intent, this::cancelWake);
+            if (wakeTurn == null) { stopSelf(startId); return START_NOT_STICKY; }
+        } else if (WakeWordService.busy() && wakeTurn == null) {
+            if (!active) stopSelf(startId);
+            return START_NOT_STICKY;
+        }
         VoiceAnnouncement pendingAnnouncement = null;
         boolean wake = ACTION_START_CONVERSATION.equals(intent.getAction());
         if (!wake && lifecycle.state() == SubscriptionVoiceLifecycle.State.CLOSED) {
@@ -402,7 +438,7 @@ public final class SubscriptionVoiceService extends Service implements AgentServ
             stopSelf(startId);
             return START_NOT_STICKY;
         }
-        if (wake) stopService(new Intent(this, VoiceListeningService.class));
+        if (wake && wakeTurn == null) stopService(new Intent(this, VoiceListeningService.class));
         if (!wake) {
             try { pendingAnnouncement = VoiceAnnouncement.fromIntent(intent); }
             catch (RuntimeException invalid) {
@@ -420,7 +456,7 @@ public final class SubscriptionVoiceService extends Service implements AgentServ
         try {
             int serviceType = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK;
             if (needsMicrophone) serviceType |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
-            startForeground(NOTIFICATION_ID, notification("Preparing Codex voice"), serviceType);
+            if (wakeTurn == null) startForeground(NOTIFICATION_ID, notification("Preparing Codex voice"), serviceType);
         } catch (RuntimeException denied) {
             Log.w("PocketSubscriptionVoice", "Voice foreground service denied ("
                 + denied.getClass().getSimpleName() + ")");
@@ -435,6 +471,10 @@ public final class SubscriptionVoiceService extends Service implements AgentServ
         // Release the wake detector's microphone before native WebRTC takes it.
         // Assistant-gesture and speak_to_user entry points did not already pause wake.
         WakeWordService.pauseFor(this);
+        if (wakeTurn != null && (!wakeTurn.active() || !AgentService.isRunning())) {
+            stopSelf(startId);
+            return START_NOT_STICKY;
+        }
         if (!AgentService.isRunning())
             startForegroundService(new Intent(this, AgentService.class).setAction(AgentService.ACTION_START));
         if (wake) {
@@ -497,6 +537,7 @@ public final class SubscriptionVoiceService extends Service implements AgentServ
         if (audioRoute != null) audioRoute.close();
         SubscriptionVoiceFailureStore.normalStop(this);
         credentialWorker.shutdownNow();
+        if (wakeTurn != null) wakeTurn.destroyed(this);
         WakeWordService.resumeAfter(this);
         stopForeground(STOP_FOREGROUND_REMOVE);
         super.onDestroy();

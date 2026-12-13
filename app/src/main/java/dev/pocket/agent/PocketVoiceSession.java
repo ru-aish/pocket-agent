@@ -19,7 +19,9 @@ public final class PocketVoiceSession extends VoiceInteractionSession {
             Toast.makeText(context, "Pocket Agent: allow microphone access in Settings", Toast.LENGTH_LONG).show();
         } else {
             try {
-                if (SubscriptionVoiceService.isActive()) {
+                if (WakeWordService.busy()) {
+                    Toast.makeText(context, "Finish the Hey Jarvis request first", Toast.LENGTH_SHORT).show();
+                } else if (SubscriptionVoiceService.isActive()) {
                     // A separate main-chat call already owns the microphone.
                     context.startActivity(new Intent(context, MainActivity.class)
                         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));

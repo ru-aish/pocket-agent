@@ -94,6 +94,30 @@ public final class AgentService extends Service {
         }
         return START_NOT_STICKY;
     }
+    // Re-check the turn on the main looper after asynchronous startup. Stop can
+    // withdraw an unsubmitted utterance; accepted jobs follow normal chat policy.
+    static void submitWake(WakeTurn turn, JSONObject command) {
+        AgentService service = instance;
+        if (service == null || service.stopping || service.startup == null) {
+            turn.end("Pocket is not ready. Re-enable Hey Jarvis.");
+            return;
+        }
+        service.startup.whenComplete((ignored, failure) -> service.main.post(() -> {
+            if (!turn.active()) return;
+            if (failure != null || service != instance || service.stopping) {
+                turn.end("Pocket stopped");
+                return;
+            }
+            try { command.put("wakeOrigin", true); }
+            catch (org.json.JSONException invalid) { turn.end("Unable to submit speech"); return; }
+            service.host.dispatch(command).whenComplete((reply, error) -> {
+                if (error != null || reply == null || !reply.optBoolean("ok"))
+                    service.publish(Json.obj("type", "voice_error",
+                        "sessionId", command.optString("voiceSessionId")));
+            });
+        }));
+    }
+
     static void reportVoiceFailure(Context context, String id, String reason) {
         try {
             JSONObject event = new JSONObject().put("type", "voice_delivery_error")
@@ -131,7 +155,9 @@ public final class AgentService extends Service {
                 try {
                     VoiceAnnouncement request = VoiceAnnouncement.fromEvent(event);
                     if (SubscriptionVoiceService.isActive()) {
-                        startForegroundService(SubscriptionVoiceSettings.announcementIntent(this, request));
+                        Intent delivery = SubscriptionVoiceSettings.announcementIntent(this, request);
+                        if (SubscriptionVoiceService.automatic()) startService(delivery);
+                        else startForegroundService(delivery);
                     } else {
                         JSONObject outcome = VoiceConversationInvitation.request(this, Json.obj(
                             "threadId", VoiceConversationInvitation.currentThread(this),

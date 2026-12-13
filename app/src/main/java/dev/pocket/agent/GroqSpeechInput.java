@@ -31,7 +31,13 @@ final class GroqSpeechInput implements AutoCloseable {
     private final AtomicBoolean closed = new AtomicBoolean(), stopped = new AtomicBoolean();
     private final OkHttpClient client = new OkHttpClient.Builder().connectTimeout(8, TimeUnit.SECONDS).readTimeout(30, TimeUnit.SECONDS).writeTimeout(12, TimeUnit.SECONDS).retryOnConnectionFailure(false).build();
     private volatile Call call;
-    GroqSpeechInput(Context context, Listener listener) { this.context = context.getApplicationContext(); this.listener = listener; }
+    private final boolean automatic;
+    GroqSpeechInput(Context context, Listener listener) { this(context, listener, false); }
+    GroqSpeechInput(Context context, Listener listener, boolean automatic) {
+        this.context = context.getApplicationContext();
+        this.listener = listener;
+        this.automatic = automatic;
+    }
     void start() {
         WakeWordService.pauseFor(this);
         try { executor.submit(this::capture); }
@@ -52,17 +58,21 @@ final class GroqSpeechInput implements AutoCloseable {
             if (recorder.getState() != AudioRecord.STATE_INITIALIZED) throw new IllegalStateException("Microphone could not start.");
             ByteArrayOutputStream audio = new ByteArrayOutputStream(); byte[] frame = new byte[3200]; int voiced = 0, quiet = 0; boolean heard = false;
             recorder.startRecording(); status("Listening… Speak, then tap Finish or pause.");
-            long deadline = android.os.SystemClock.elapsedRealtime() + 30000;
+            long started = android.os.SystemClock.elapsedRealtime();
+            long deadline = started + (automatic ? 20_000 : 30_000);
+            boolean endpoint = false;
             while (!closed.get() && !stopped.get() && android.os.SystemClock.elapsedRealtime() < deadline) {
                 int count = recorder.read(frame, 0, frame.length); if (count < 0) throw new IllegalStateException("Microphone capture failed.");
                 count -= count % 2; if (count == 0) continue; audio.write(frame, 0, count);
                 double energy = 0; for (int i = 0; i < count; i += 2) { short sample = (short) ((frame[i + 1] << 8) | (frame[i] & 255)); energy += (double) sample * sample; }
                 if (Math.sqrt(energy / (count / 2)) > 740) { voiced++; quiet = 0; if (voiced >= 2) heard = true; } else if (heard) quiet++;
-                if (heard && audio.size() >= 32000 && quiet >= 12) break;
+                if (heard && audio.size() >= 32000 && quiet >= 12) { endpoint = true; break; }
+                if (automatic && !heard && android.os.SystemClock.elapsedRealtime() - started >= 5000) break;
             }
             recorder.stop(); recorder.release(); recorder = null; Arrays.fill(frame, (byte) 0);
             if (closed.get()) return;
             if (!heard) throw new IllegalStateException("No clear speech detected. Try again or choose system speech.");
+            if (automatic && !endpoint) throw new IllegalStateException("Speech timed out. Please try again.");
             pcm = audio.toByteArray(); status("Transcribing with Groq Whisper…");
             ByteBuffer header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN);
             header.put(new byte[]{82,73,70,70}).putInt(36 + pcm.length).put(new byte[]{87,65,86,69,102,109,116,32}).putInt(16).putShort((short) 1).putShort((short) 1).putInt(16000).putInt(32000).putShort((short) 2).putShort((short) 16).put(new byte[]{100,97,116,97}).putInt(pcm.length);

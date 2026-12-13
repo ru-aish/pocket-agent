@@ -62,7 +62,14 @@ final class AndroidShortSpeechRecognizer implements AutoCloseable, DeepgramVoice
     private ParcelFileDescriptor writePipe;
     private SpeechRecognizer recognizer;
 
+    private final boolean allowPersonalHints;
+
     AndroidShortSpeechRecognizer(Context context, Callback callback) {
+        this(context, callback, true);
+    }
+
+    AndroidShortSpeechRecognizer(Context context, Callback callback, boolean allowPersonalHints) {
+        this.allowPersonalHints = allowPersonalHints;
         this.context = context.getApplicationContext();
         this.callback = callback;
         writer = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
@@ -103,7 +110,7 @@ final class AndroidShortSpeechRecognizer implements AutoCloseable, DeepgramVoice
                 .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
                 .putExtra(RecognizerIntent.EXTRA_ENABLE_FORMATTING,
                     RecognizerIntent.FORMATTING_OPTIMIZE_QUALITY)
-                .putExtra(RecognizerIntent.EXTRA_ENABLE_BIASING_DEVICE_CONTEXT, true)
+                .putExtra(RecognizerIntent.EXTRA_ENABLE_BIASING_DEVICE_CONTEXT, allowPersonalHints)
                 .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, readPipe)
                 .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, 16000)
                 .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
@@ -129,6 +136,7 @@ final class AndroidShortSpeechRecognizer implements AutoCloseable, DeepgramVoice
     }
 
     private ArrayList<String> recognitionBiases() {
+        if (!allowPersonalHints) return new ArrayList<>();
         boolean granted = context.checkSelfPermission(Manifest.permission.READ_CONTACTS)
             == PackageManager.PERMISSION_GRANTED;
         boolean startRefresh = false;

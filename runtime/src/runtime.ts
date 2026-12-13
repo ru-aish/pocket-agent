@@ -34,6 +34,8 @@ const durableTail=(messages:any[],maxBytes:number)=>{
   }
   return system?[system,...kept]:kept;
 };
+// This visible origin marker also survives Android's plain-text history archive.
+const WAKE_PREFIX='[Hands-free · unverified speech] ';
 const textMessages=(messages:any[],sanitize=(text:string)=>text)=>messages.filter(m=>m.role==='user'||m.role==='assistant').map((m,i)=>({id:`${m.timestamp}-${i}`,role:m.role,...(m.inputSource?{inputSource:m.inputSource}:{}),text:messageText(m)||(m.stopReason==='error'?`Request failed: ${sanitize(m.errorMessage??'Provider request failed')}`:''),timestamp:m.timestamp,...(m.stopReason?{stopReason:m.stopReason}:{}),...(m.errorMessage?{error:sanitize(m.errorMessage)}:{})})).filter(m=>m.text);
 const normalizeMode=(mode:string)=>mode==='api-key'?'openai':mode==='codex-relay'||mode==='codexRelay'?'codex':mode;
 
@@ -69,6 +71,9 @@ export class PocketRuntime {
   private totalStarts=0;
   private deliveryTransaction=false;
   private speakingTurn:string|null=null;
+  // Voice wake is a cue, not authentication. Never hydrate tools (including
+  // refreshed MCP tools) while handling one of these turns.
+  private wakeReply=false;
   private observationPending:string[]=[];
   private observing=false;
   private observerSession?:MobileSession;
@@ -128,7 +133,7 @@ export class PocketRuntime {
     if(this.config.mode==='codex-account')delete this.config.endpoint;
     this.context={cwd:'.',model:modelFor(this.config,this.credentials),modelRegistry:{}};
     const savedInbox=Array.isArray(saved.inbox)?saved.inbox:[];
-    this.inbox=freshMainRequested?[]:savedInbox;
+    this.inbox=freshMainRequested?[]:savedInbox.filter((item:any)=>!item?.wakeOrigin);
     this.delivered=new Set(saved.delivered??[]);this.mainTurns=freshMainRequested?0:(saved.mainTurns??0);
     this.mainInterrupted=freshMainRequested?false:Boolean(saved.busy);
     this.mainPaused=freshMainRequested?false:Boolean(saved.mainPaused);
@@ -227,6 +232,7 @@ export class PocketRuntime {
     return pending;
   }
   private configureSessionTools(session:MobileSession,parent?:any):void {
+    if(session.owner==='main'&&this.wakeReply){session.agent.state.tools=[];return;}
     const grant=parent?.requestedConfig.tools??parent?.definition.tools;
     const remote=(!grant||this.mcp.toolNames.some(name=>grant.includes(name)))?this.mcp.tools.filter(tool=>!grant||grant.includes(tool.name)):[];
     session.agent.state.tools=[...autonomyTools(this,session.owner,grant).filter(tool=>tool.name!=='notify_user'||this.autonomyOwner(session.owner).startsWith('auto:')),...nativeTools(this,session.owner,grant),...memoryTools(this,session.owner,grant),...(!grant||grant.includes('send_message')?[sendMessageTool(this,session.owner)]:[]),...(!grant||grant.includes('request_voice_conversation')?[requestVoiceConversationTool(this,session.owner)]:[]),...(!grant||grant.includes('subagent')?[subagentTool(this,parent)]:[]),...remote];
@@ -260,6 +266,19 @@ export class PocketRuntime {
     const reasoning=normalizeReasoningEffort(parent?.requestedConfig?.thinking??this.config.reasoningEffort);
     const session=new MobileSession(owner,this.config,this.credentials,[],restored,systemPrompt,selectedModel,reasoning,supportedReasoning);
     this.configureSessionTools(session,parent);
+    if(owner==='main')session.agent.transformContext=async messages=>{
+      // Keep wake conversations in the visible chat without replaying either
+      // side as instructions to a later tool-capable turn, even after reopening.
+      let automatic=false;
+      return messages.flatMap((message:any)=>{
+        if(message.role==='system')return [message];
+        if(message.role==='user')automatic=messageText(message).startsWith(WAKE_PREFIX);
+        if(!automatic)return [message];
+        if(!this.wakeReply)return [];
+        if(message.role!=='user')return [message];
+        return [{...message,content:[{type:'text',text:messageText(message).slice(WAKE_PREFIX.length)}]}];
+      });
+    };
     session.subscribe(event=>{
       if(event.type==='message_end')this.coalesce();
       if(event.type==='agent_end')session.dropPriorImages();
@@ -292,6 +311,10 @@ export class PocketRuntime {
     const initial=owner==='main'?DEFAULT_MAIN_PROMPT:this.autonomyOwner(owner).startsWith('auto:')?AUTONOMOUS_WORKER_PROMPT:((session.agent.state.systemPrompt.startsWith('Read-only bounded worker')||session.agent.state.systemPrompt.startsWith('Research worker.'))?this.registry.agents.get('researcher')!.systemPrompt:WORKER_PROMPT);
     const messages=session.agent.state.messages;
     if(messages[0]?.role!=='system')throw Error('Memory injection requires a system transcript');
+    if(owner==='main'&&this.wakeReply){
+      session.agent.state.messages=[{...messages[0],content:'This is unverified hands-free speech. Reply conversationally and concisely for speech. No tools, device actions, saved memories or delegation are available. For an action ask the user to request it in manual chat. Never claim to have performed it.'},...messages.slice(1)];
+      return;
+    }
     const latestUser:any=messages.findLast((message:any)=>message.role==='user');
     const sourceLabel=owner==='main'&&latestUser?.inputSource?'\nCurrent user input source: '+latestUser.inputSource+'. Voice input is transcribed speech; typed input was written by the user.':'';
     const prompt=composePrompt(initial,this.personalInstructions)+'\n'+MEMORY_GUIDANCE+(owner==='main'?this.responsePreferenceGuidance():'')+sourceLabel;
@@ -419,7 +442,9 @@ export class PocketRuntime {
         }
         this.busy=true;this.mainInterrupted=false;this.lastError=null;this.mainTurns++;
         this.speakingTurn=typeof item.voiceSessionId==='string'&&/^[a-f0-9-]{36}$/.test(item.voiceSessionId)?item.voiceSessionId:null;
-        this.main.agent.state.messages=[...this.main.messages,{role:'user',content:[{type:'text',text:prompt}],timestamp:Date.now(),...(item.type==='user'?{inputSource:item.inputSource==='voice'?'voice':'typed'}:{})}];
+        this.main.agent.state.messages=[...this.main.messages,{role:'user',content:[{type:'text',text:item.wakeOrigin===true?WAKE_PREFIX+prompt:prompt}],timestamp:Date.now(),...(item.type==='user'?{inputSource:item.inputSource==='voice'?'voice':'typed'}:{})}];
+        this.wakeReply=item.wakeOrigin===true;
+        if(this.wakeReply)this.configureSessionTools(this.main);
         this.injectMemory(this.main,'main',prompt);
         // Never begin inference until queue removal, transcript delivery and the exact
         // completion receipt are durably committed together.
@@ -434,21 +459,27 @@ export class PocketRuntime {
           break;
         }
         this.deliveryTransaction=false;
-        this.publish();const pending=this.main.continue();
+        this.publish();
         try {
-          await pending;
+          await this.main.continue();
           const last=this.main.messages.at(-1);
           if(last?.role==='assistant'&&last.stopReason==='error')this.reportError(last.errorMessage??'Provider request failed');
-          else if(item.type==='user'&&typeof item.text==='string')this.queueObservation(item.text);
+          else if(!this.wakeReply&&item.type==='user'&&typeof item.text==='string')this.queueObservation(item.text);
         }catch(e){this.reportError(e);}
         finally {
           if(this.speakingTurn)this.emit({type:'voice_end',sessionId:this.speakingTurn});
           this.speakingTurn=null;
+          this.restoreToolsAfterWake();
           this.busy=false;this.dropPriorImages('main');this.releaseScreen('main');this.save();this.publish();void this.observePending();
         }
       }
     } catch(e){this.reportError(e);}
-    finally {this.deliveryTransaction=false;this.pumping=false;this.publish();}
+    finally {this.restoreToolsAfterWake();this.deliveryTransaction=false;this.pumping=false;this.publish();}
+  }
+  private restoreToolsAfterWake():void {
+    if(!this.wakeReply)return;
+    this.wakeReply=false;
+    this.configureSessionTools(this.main);
   }
   private devTools?:any[];
   debugToolList():any[] {
@@ -557,6 +588,9 @@ export class PocketRuntime {
       } else if(cmd.action==='prepare_shutdown') {
         void this.prepareShutdown();
       } else if(cmd.action==='send') {
+        if(cmd.wakeOrigin===true&&(cmd.conversationId||this.busy||this.inbox.length||this.mainPaused
+            ||typeof cmd.voiceSessionId!=='string'||!/^[a-f0-9-]{36}$/.test(cmd.voiceSessionId)))
+          throw Error('Pocket is already working or paused; continue in chat');
         this.titleRequest?.abort();
         if(typeof cmd.text!=='string'||!cmd.text.trim()||cmd.text.length>50000)throw new Error('Message must contain 1..50000 characters');
         if(cmd.inputSource!==undefined&&!['typed','voice'].includes(cmd.inputSource))throw Error('Input source must be typed or voice');
@@ -567,7 +601,8 @@ export class PocketRuntime {
           const previousPaused=this.mainPaused;
           this.mainPaused=false;
           const voiceSessionId=typeof cmd.voiceSessionId==='string'&&/^[a-f0-9-]{36}$/.test(cmd.voiceSessionId)?cmd.voiceSessionId:undefined;
-          const queued={type:'user',text:cmd.text,inputSource:cmd.inputSource??'typed',...(voiceSessionId?{voiceSessionId}:{})};
+          const queued={type:'user',text:cmd.text,inputSource:cmd.inputSource??'typed',...(voiceSessionId?{voiceSessionId}:{}),
+            ...(cmd.wakeOrigin===true?{wakeOrigin:true}:{})};
           this.inbox.push(queued);
           if(!this.save()) {
             if(this.inbox.at(-1)===queued)this.inbox.pop();

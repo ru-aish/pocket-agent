@@ -474,6 +474,12 @@ final class DeepgramVoice implements AutoCloseable {
         return microphone != null && microphone.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING;
     }
 
+    // A privacy stop should not drain queued audio into a closing WebSocket.
+    synchronized void cancelCapture() {
+        if (sttSocket != null) sttSocket.cancel();
+        stopListening();
+    }
+
     synchronized void stopListening() {
         if (!listening && microphone == null && sttSocket == null && captured.isEmpty()) return;
         ++captureEpoch;

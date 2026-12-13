@@ -29,6 +29,48 @@ class Bridge implements NativeBridge {
 async function until(fn:()=>any,timeout=4000):Promise<void>{const end=Date.now()+timeout;while(!fn()){if(Date.now()>end)throw new Error('Timed out');await delay(10);}}
 const command=(r:PocketRuntime,cmd:any)=>assert.equal(JSON.parse(r.dispatch(JSON.stringify(cmd))).ok,true);
 
+test('automatic voice speaks through Pi with no tools and restores manual access',async()=>{
+ const bridge=new Bridge(),runtime=new PocketRuntime(bridge);
+ const id='11111111-2222-4333-8444-555555555555';
+ const main=runtime.main,run=main.continue.bind(main);
+ const names=()=>main.agent.state.tools.map((tool:any)=>tool.name);
+ assert.ok(names().includes('phone_shell')&&names().includes('subagent'));
+ let captures=0;
+ main.continue=async()=>{
+   captures++;assert.deepEqual(names(),[]);
+   (runtime as any).configureSessionTools(main); // asynchronous MCP refresh cannot re-enable tools
+   assert.deepEqual(names(),[]);
+   await run();
+ };
+ command(runtime,{action:'send',inputSource:'voice',text:'Hello from the room',voiceSessionId:id,wakeOrigin:true});
+ await until(()=>bridge.events.some(e=>e.sessionId===id&&e.type==='voice_end'));
+ assert.equal(captures,1);
+ assert.ok(bridge.events.some(e=>e.sessionId===id&&e.type==='voice_delta'&&e.text.includes('Hello from the room')));
+ assert.deepEqual(bridge.tools,[]);assert.ok(names().includes('phone_shell')&&names().includes('subagent'));
+ assert.ok(runtime.state().messages.some((m:any)=>m.text.includes('unverified speech')));
+ const visibleToTools=await main.agent.transformContext!(main.messages);
+ assert.ok(!visibleToTools.some((m:any)=>m.role!=='system'&&messageText(m).includes('Hello from the room')));
+ main.continue=run;
+ command(runtime,{action:'send',inputSource:'typed',text:'phone capabilities'});
+ await until(()=>bridge.tools.some(t=>t.name==='phone_capabilities'));
+});
+
+test('a wake cannot queue behind an unrelated job or reopen after process death',async()=>{
+ const bridge=new Bridge(),runtime=new PocketRuntime(bridge);
+ const voice={action:'send',inputSource:'voice',text:'Hello',wakeOrigin:true,voiceSessionId:'11111111-2222-4333-8444-555555555555'};
+ runtime.busy=true;
+ assert.equal(JSON.parse(runtime.dispatch(JSON.stringify(voice))).ok,false);
+ runtime.busy=false;
+ (runtime as any).mainPaused=true;
+ assert.equal(JSON.parse(runtime.dispatch(JSON.stringify(voice))).ok,false);
+ assert.equal((runtime as any).mainPaused,true);
+ (runtime as any).mainPaused=false;
+ assert.equal(JSON.parse(runtime.dispatch(JSON.stringify({...voice,conversationId:'worker'}))).ok,false);
+ bridge.state={...bridge.state,inbox:[{type:'user',...voice}]};
+ const restored=new PocketRuntime(bridge);
+ assert.equal((restored as any).inbox.length,0);
+});
+
 test('previous main chats reopen with their context and accept further messages',async()=>{
  class ChatBridge extends Bridge {
   readonly chats=new Map<string,Array<{role:'user'|'assistant';text:string;timestamp:number}>>();
