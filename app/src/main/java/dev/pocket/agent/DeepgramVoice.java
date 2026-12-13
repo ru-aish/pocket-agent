@@ -15,7 +15,6 @@ import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
 import java.util.ArrayDeque;
-import java.util.Arrays;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -111,19 +110,6 @@ final class DeepgramVoice implements AutoCloseable {
             .connectTimeout(12, TimeUnit.SECONDS).build();
         this.connector = connector == null ? client::newWebSocket : connector;
         this.sttUrl = sttUrl;
-    }
-
-    /** Queue the last locally captured wake-word frames before live microphone frames.
-     * One-time session preroll is memory-only and never sent before Deepgram connects. */
-    synchronized void primeWakePcm(byte[] preroll) {
-        if (closed || listening || preroll == null || preroll.length == 0) return;
-        if (preroll.length > 32000 || preroll.length % 2 != 0)
-            throw new IllegalArgumentException("Invalid wake PCM preroll");
-        for (int offset = 0; offset < preroll.length; offset += 2560) {
-            int length = Math.min(2560, preroll.length - offset);
-            byte[] frame = Arrays.copyOfRange(preroll, offset, offset + length);
-            if (!captured.offer(frame, length)) throw new IllegalStateException("Wake preroll queue full");
-        }
     }
 
     synchronized void startOutput() {

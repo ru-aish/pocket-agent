@@ -3,51 +3,48 @@ package dev.pocket.agent;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.media.MediaRecorder;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.IOException;
 
-/** Wake-word tuning is independent from the Deepgram/provider credentials. */
+/** Research pack is provisioned privately after install. No download, asset fallback or release flag. */
 final class WakeWordSettings {
-    static final int DEFAULT_PERCENT = 75;
-    static final int MIN_PERCENT = 1;
-    static final int MAX_PERCENT = 99;
-    static final int SOURCE_VOICE_RECOGNITION = 0;
-    static final int SOURCE_STANDARD_MIC = 1;
-    private static final String PREFS = "wakeword";
-    private static final String THRESHOLD_KEY = "threshold_percent";
+    static final String UNAVAILABLE = "Jarvis 1 (RS1) is unavailable. This build has no local model.";
+    static final String PRIVACY = "Listen for “Hey Jarvis” in the background. Audio stays in memory "
+        + "on this phone. A match only plays a sound and updates the notification. "
+        + "Start voice separately to use your selected speech provider.";
     private static final String AUDIO_SOURCE_KEY = "audio_source";
 
-    static int thresholdPercent(Context context) {
-        int value = prefs(context).getInt(THRESHOLD_KEY, DEFAULT_PERCENT);
-        return Math.max(MIN_PERCENT, Math.min(MAX_PERCENT, value));
+    static File pack(Context context) {
+        return new File(context.getNoBackupFilesDir(), "spring.jck");
     }
 
-    static float threshold(Context context) {
-        return thresholdPercent(context) / 100f;
+    static boolean provisioned(Context context) {
+        return BuildConfig.DEBUG && pack(context).isFile() && pack(context).length() == JarvisDetector.PACK_SIZE;
     }
 
-    static void setThresholdPercent(Context context, int value) {
-        if (value < MIN_PERCENT || value > MAX_PERCENT)
-            throw new IllegalArgumentException("Wake threshold must be between 1 and 99 percent");
-        prefs(context).edit().putInt(THRESHOLD_KEY, value).apply();
-        WakeWordService.updateThreshold(value / 100f);
+    static JarvisDetector load(Context context) throws IOException {
+        if (!provisioned(context)) throw new IOException(UNAVAILABLE);
+        try (FileInputStream stream = new FileInputStream(pack(context))) {
+            return new JarvisDetector(stream);
+        }
     }
 
     static int audioSource(Context context) {
-        return prefs(context).getInt(AUDIO_SOURCE_KEY, SOURCE_VOICE_RECOGNITION) == SOURCE_STANDARD_MIC
-            ? MediaRecorder.AudioSource.MIC : MediaRecorder.AudioSource.VOICE_RECOGNITION;
+        return standardMicrophone(context) ? MediaRecorder.AudioSource.MIC : MediaRecorder.AudioSource.VOICE_RECOGNITION;
     }
 
     static boolean standardMicrophone(Context context) {
-        return prefs(context).getInt(AUDIO_SOURCE_KEY, SOURCE_VOICE_RECOGNITION) == SOURCE_STANDARD_MIC;
+        return prefs(context).getInt(AUDIO_SOURCE_KEY, 0) == 1;
     }
 
     static void setStandardMicrophone(Context context, boolean standard) {
-        prefs(context).edit().putInt(AUDIO_SOURCE_KEY,
-            standard ? SOURCE_STANDARD_MIC : SOURCE_VOICE_RECOGNITION).apply();
+        prefs(context).edit().putInt(AUDIO_SOURCE_KEY, standard ? 1 : 0).apply();
     }
 
     private static SharedPreferences prefs(Context context) {
-        return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        return context.getSharedPreferences("wakeword", Context.MODE_PRIVATE);
     }
 
-    private WakeWordSettings() { }
+    private WakeWordSettings() {}
 }

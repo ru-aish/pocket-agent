@@ -312,7 +312,7 @@ public final class SubscriptionVoiceActivationDeviceTest {
                         SubscriptionVoiceService.isActive());
                 assertEquals("Setup guidance should not be recorded as a failed voice activation",
                         "", SubscriptionVoiceFailureStore.lastStatus(ctx));
-                Intent assistant = SubscriptionVoiceSettings.wakeIntent(ctx);
+                Intent assistant = SubscriptionVoiceSettings.assistantIntent(ctx);
                 assertEquals(VoiceListeningService.class.getName(), assistant.getComponent().getClassName());
             } finally {
                 activity.finish();
@@ -334,7 +334,7 @@ public final class SubscriptionVoiceActivationDeviceTest {
         try {
             assertTrue(old.edit().putBoolean("enabled", true).commit());
             assertEquals(VoiceListeningService.class.getName(),
-                SubscriptionVoiceSettings.wakeIntent(ctx).getComponent().getClassName());
+                SubscriptionVoiceSettings.assistantIntent(ctx).getComponent().getClassName());
             assertEquals(SubscriptionVoiceService.class.getName(),
                 SubscriptionVoiceSettings.conversationIntent(ctx).getComponent().getClassName());
         } finally {

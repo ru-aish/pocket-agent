@@ -32,12 +32,17 @@ final class GroqSpeechInput implements AutoCloseable {
     private final OkHttpClient client = new OkHttpClient.Builder().connectTimeout(8, TimeUnit.SECONDS).readTimeout(30, TimeUnit.SECONDS).writeTimeout(12, TimeUnit.SECONDS).retryOnConnectionFailure(false).build();
     private volatile Call call;
     GroqSpeechInput(Context context, Listener listener) { this.context = context.getApplicationContext(); this.listener = listener; }
-    void start() { executor.submit(this::capture); }
+    void start() {
+        WakeWordService.pauseFor(this);
+        try { executor.submit(this::capture); }
+        catch (RuntimeException rejected) { WakeWordService.resumeAfter(this); throw rejected; }
+    }
     void finish() { stopped.set(true); }
     private void status(String value) { main.post(() -> { if (!closed.get()) listener.status(value); }); }
     private void capture() {
         AudioRecord recorder = null; byte[] pcm = null;
         try {
+            if (closed.get()) return;
             String key = new VoiceCredentialStore(context, "groq").read();
             if (key.isEmpty()) throw new IllegalStateException("Add your Groq speech key in Voice settings.");
             int size = Math.max(6400, AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT));
@@ -56,6 +61,7 @@ final class GroqSpeechInput implements AutoCloseable {
                 if (heard && audio.size() >= 32000 && quiet >= 12) break;
             }
             recorder.stop(); recorder.release(); recorder = null; Arrays.fill(frame, (byte) 0);
+            main.post(() -> WakeWordService.resumeAfter(this));
             if (closed.get()) return;
             if (!heard) throw new IllegalStateException("No clear speech detected. Try again or choose system speech.");
             pcm = audio.toByteArray(); status("Transcribing with Groq Whisper…");
@@ -75,7 +81,11 @@ final class GroqSpeechInput implements AutoCloseable {
         } catch (Exception error) {
             String message = error instanceof IllegalStateException ? error.getMessage() : "Groq voice could not complete. Check microphone access and your connection.";
             main.post(() -> { if (!closed.get()) listener.failure(message); });
-        } finally { if (recorder != null) { try { recorder.stop(); } catch (IllegalStateException alreadyStopped) { } recorder.release(); } if (pcm != null) Arrays.fill(pcm, (byte) 0); }
+        } finally {
+            if (recorder != null) { try { recorder.stop(); } catch (IllegalStateException alreadyStopped) { } recorder.release(); }
+            if (pcm != null) Arrays.fill(pcm, (byte) 0);
+            main.post(() -> WakeWordService.resumeAfter(this));
+        }
     }
-    @Override public void close() { if (closed.compareAndSet(false, true)) { stopped.set(true); Call active = call; if (active != null) active.cancel(); executor.shutdownNow(); client.dispatcher().executorService().shutdown(); client.connectionPool().evictAll(); } }
+    @Override public void close() { if (closed.compareAndSet(false, true)) { stopped.set(true); Call active = call; if (active != null) active.cancel(); executor.shutdown(); client.dispatcher().executorService().shutdown(); client.connectionPool().evictAll(); } }
 }

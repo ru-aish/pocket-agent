@@ -20,6 +20,66 @@ import static org.junit.Assert.*;
 public class NativeUiDeviceTest {
     @Rule public ActivityTestRule<MainActivity> activity = new ActivityTestRule<>(MainActivity.class);
 
+    @Test public void localWakeRequiresProvisioningAndExplicitConsent() throws Exception {
+        org.junit.Assume.assumeTrue(CredentialStore.isEmulator());
+        MainActivity app = activity.getActivity();
+        wakeForUiTest();
+        ready("typeof window.pocketRequest==='function'");
+        settings();
+        clickTextRoute("Voice & wake word");
+        ready("!!document.querySelector('#local-wake')");
+        String box = "document.querySelector('#local-wake')";
+        assertEquals("false", eval(box + ".checked"));
+        if (!WakeWordSettings.provisioned(app)) {
+            assertEquals("true", eval(box + ".disabled"));
+            ready("document.querySelector('#settings-screen').textContent.includes('no local model')");
+            eval(box + ".click()");
+            android.os.SystemClock.sleep(1200);
+            assertFalse(WakeWordService.enabled());
+            assertFalse(WakeWordService.isListening());
+            assertEquals("false", eval(box + ".checked"));
+            return;
+        }
+
+        try {
+            ready("!" + box + ".disabled");
+            eval(box + ".click()");
+            clickConsent("Cancel");
+            assertFalse(WakeWordService.enabled());
+            assertEquals("false", eval(box + ".checked"));
+            eval(box + ".click()");
+            clickConsent("Enable");
+            ready(box + ".checked && " + box + ".closest('label').textContent.includes('Listening on this phone')");
+            assertTrue(WakeWordService.isListening());
+            android.os.SystemClock.sleep(1200);
+            assertFalse(VoiceListeningService.isActive());
+            assertFalse(SubscriptionVoiceService.isActive());
+            assertFalse(AgentService.isRunning());
+            eval(box + ".click()");
+            ready("!" + box + ".checked");
+            assertFalse(WakeWordService.isListening());
+        } finally {
+            InstrumentationRegistry.getInstrumentation().runOnMainSync(() -> WakeWordService.disableImmediately(app));
+        }
+    }
+
+    private void clickConsent(String label) {
+        android.app.UiAutomation automation = InstrumentationRegistry.getInstrumentation().getUiAutomation();
+        long deadline = android.os.SystemClock.elapsedRealtime() + 5000;
+        while (android.os.SystemClock.elapsedRealtime() < deadline) {
+            android.view.accessibility.AccessibilityNodeInfo root = automation.getRootInActiveWindow();
+            if (root != null) for (android.view.accessibility.AccessibilityNodeInfo item : root.findAccessibilityNodeInfosByText(label)) {
+                if (label.equalsIgnoreCase(String.valueOf(item.getText())) && item.isClickable()
+                        && item.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK)) {
+                    InstrumentationRegistry.getInstrumentation().waitForIdleSync();
+                    return;
+                }
+            }
+            android.os.SystemClock.sleep(100);
+        }
+        fail("Missing consent button: " + label);
+    }
+
     @Test public void webSettingsReuseSavedProviderProfilesWithoutRetestingUnchangedKeys() throws Exception {
         org.junit.Assume.assumeTrue(CredentialStore.isEmulator());wakeForUiTest();ready("typeof window.pocketRequest==='function'");
         MainActivity app=activity.getActivity();android.content.SharedPreferences secrets=app.getSharedPreferences("provider-secrets",0);String original=secrets.getString("encrypted",null);CredentialStore store=new CredentialStore(app);

@@ -36,12 +36,11 @@
 
 -keep class dev.pocket.agent.MemoryStore { *; }
 
-# ONNX Runtime uses Java classes referenced through JNI in release builds.
--keep class ai.onnxruntime.** { *; }
+# Release instrumentation accesses the RS1 policy and the missing-pack path.
+-keep class dev.pocket.agent.Rs1Gate { *; }
 -keep class dev.pocket.agent.JarvisDetector { *; }
 
 # Release instrumentation accesses these package APIs by their original names.
--keep class dev.pocket.agent.JarvisProfile** { *; }
 -keep class dev.pocket.agent.DeepgramVoice** { *; }
 -keep class dev.pocket.agent.PcmCaptureQueue { *; }
 -keep class dev.pocket.agent.WakeWordService { *; }
@@ -58,7 +57,7 @@
 -keep class okio.ByteString { *; }
 -keep class okio.ByteString$Companion { *; }
 
-# Release instrumentation directly exercises persisted local wake tuning.
+# Release instrumentation directly exercises the local microphone source setting.
 -keep class dev.pocket.agent.WakeWordSettings { *; }
 -keep class dev.pocket.agent.SubscriptionVoiceFailureStore { *; }
 -keep class dev.pocket.agent.SubscriptionVoiceSettings { *; }

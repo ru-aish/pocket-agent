@@ -58,7 +58,6 @@ public final class AgentService extends Service {
             AutonomyStore.requestEnabled(this,false,error->Log.w("PocketAgent","Could not persist automation pause",error));
             if(host!=null)host.dispatch(Json.obj("action","stop_all"));
             WakeWordService.disableImmediately(this);
-            stopService(new Intent(this, WakeWordService.class));
             stopService(new Intent(this, VoiceListeningService.class));
             stopService(new Intent(this, SubscriptionVoiceService.class));
             stopSelf(); return START_NOT_STICKY;

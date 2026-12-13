@@ -89,7 +89,7 @@ export function createSettings({screen,onClose,getTheme,setTheme,onProviderChang
     } else if(route==='voice') {
       heading('A conversation, out loud.','Choose how Pocket hears you.');
       select(body,'stt','Speech recognition',[['android','Android / system default'],['groq','Groq Whisper'],['deepgram','Deepgram'],['hybrid','Hybrid · Android app']],prefs.stt,value=>{prefs.stt=value;persist();render('voice');});
-      const voice=group();toggle(voice,'wake','Hey Jarvis','Always-listening wake word · Android app only.');voice.querySelector('input').disabled=true;
+      const voice=group();toggle(voice,'wake','Hey Jarvis','Jarvis 1 (RS1) · Requires a provisioned Android evaluation build.');voice.querySelector('input').disabled=true;
       if(prefs.stt==='groq')disposeConnection=mountVoiceConnection(body,'groq');
       else if(prefs.stt==='deepgram')disposeConnection=mountVoiceConnection(body,'deepgram');
       else if(prefs.stt==='hybrid')nativeNote('Hybrid recognition is available in the Android app. This browser uses system speech.');

@@ -434,14 +434,12 @@ public final class SubscriptionVoiceService extends Service implements AgentServ
         }
         // Release the wake detector's microphone before native WebRTC takes it.
         // Assistant-gesture and speak_to_user entry points did not already pause wake.
-        WakeWordService.pauseForConversation();
+        WakeWordService.pauseFor(this);
         if (!AgentService.isRunning())
             startForegroundService(new Intent(this, AgentService.class).setAction(AgentService.ACTION_START));
         if (wake) {
             // The default Android recognizer owns the first utterance; WebRTC
             // recording starts only after it releases the microphone.
-            byte[] preroll = intent.getByteArrayExtra(WakeWordService.EXTRA_WAKE_PREROLL);
-            if (preroll != null) java.util.Arrays.fill(preroll, (byte) 0);
             lifecycle.wake(SystemClock.elapsedRealtime());
         } else {
             if (!lifecycle.announce(pendingAnnouncement.id, pendingAnnouncement.message,
@@ -499,7 +497,7 @@ public final class SubscriptionVoiceService extends Service implements AgentServ
         if (audioRoute != null) audioRoute.close();
         SubscriptionVoiceFailureStore.normalStop(this);
         credentialWorker.shutdownNow();
-        WakeWordService.resumeAfterConversation(this);
+        WakeWordService.resumeAfter(this);
         stopForeground(STOP_FOREGROUND_REMOVE);
         super.onDestroy();
     }

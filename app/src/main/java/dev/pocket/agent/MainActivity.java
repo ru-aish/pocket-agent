@@ -91,6 +91,11 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
     private final java.util.Map<String, PocketWebUi.Reply> webRequests = new java.util.HashMap<>();
     private final java.util.Map<String, JSONArray> webModelProofs = new java.util.HashMap<>();
     private String pendingVoiceInvitation;
+    private static final Object SYSTEM_DICTATION = new Object();
+    private final Runnable wakeChanged = () -> {
+        if (pocketUi != null) pocketUi.event("wake", json("enabled", WakeWordService.enabled(),
+            "status", WakeWordService.state(), "available", WakeWordSettings.provisioned(this)));
+    };
     @Override public void onCreate(Bundle saved) {
         super.onCreate(saved); store = new StateStore(this);
         LinearLayout root = column(); root.setPadding(dp(20), dp(12), dp(20), dp(12));
@@ -145,6 +150,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
         }); controls.addView(send, new LinearLayout.LayoutParams(0, -2, 1));
         controls.addView(button("Stop response", () -> command(json("action", "stop_main"))));
         controls.addView(button("Stop all", () -> {
+            WakeWordService.disableImmediately(this);
             AutonomyStore.requestEnabled(this,false,error->runOnUiThread(()->toast("Could not persist automation pause")));
             RuntimeHost shared=RuntimeOwner.peekHost();if(shared!=null)shared.dispatch(json("action","stop_all"));
             if (AgentService.isRunning()) startService(new Intent(this, AgentService.class).setAction(AgentService.ACTION_STOP));
@@ -212,7 +218,10 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
         } else requestVoiceConversation();
     }
     @Override protected void onStart() {
-        super.onStart(); AgentService.observe(this); SubscriptionVoiceService.observe(this); state = store.load(); render();
+        super.onStart();
+        WakeWordService.observe(wakeChanged);
+        wakeChanged.run();
+        AgentService.observe(this); SubscriptionVoiceService.observe(this); state = store.load(); render();
         JSONArray events = store.recentEvents();
         for (int i = 0; i < events.length(); i++) {
             JSONObject event = events.optJSONObject(i);
@@ -224,7 +233,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
             }
         }
     }
-    @Override protected void onStop() { if(groqCapture!=null){groqCapture.close();groqCapture=null;if(pocketUi!=null)pocketUi.event("voice",json("active",false,"message","Recording stopped"));}AgentService.unobserve(this); SubscriptionVoiceService.unobserve(this); super.onStop(); }
+    @Override protected void onStop() { WakeWordService.unobserve(wakeChanged); if(groqCapture!=null){groqCapture.close();groqCapture=null;if(pocketUi!=null)pocketUi.event("voice",json("active",false,"message","Recording stopped"));}AgentService.unobserve(this); SubscriptionVoiceService.unobserve(this); super.onStop(); }
     @Override public void onVoiceState(boolean active, String message) {
         if(pocketUi!=null)pocketUi.event("voice",json("active",active,"message",message));
         voiceConversation.setText(active ? "Disconnect Codex voice" : "Start Codex voice");
@@ -851,7 +860,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
     private JSONObject webSnapshot() throws Exception { return webSnapshot(state); }
     private JSONObject webSnapshot(JSONObject currentState) throws Exception {
         JSONObject config = new CredentialStore(this).get(); String mode=config.optString("authMode");
-        JSONObject prefs=json("name",getSharedPreferences("pocket-ui",0).getString("name",""),"provider",java.util.List.of("nebius","opencode","codex-account").contains(mode)?mode:"none","model",config.optString("model"),"reasoning",config.optString("reasoningEffort","low"),"preferredReasoning",config.optString("preferredReasoningEffort",config.optString("reasoningEffort","low")),"instructions",currentState.optString("personalInstructions"),"stt",getSharedPreferences("pocket-ui",0).getString("voiceEngine","system"),"wake",WakeWordService.enabled(this),"autonomy",AutonomyStore.enabled(this));
+        JSONObject prefs=json("name",getSharedPreferences("pocket-ui",0).getString("name",""),"provider",java.util.List.of("nebius","opencode","codex-account").contains(mode)?mode:"none","model",config.optString("model"),"reasoning",config.optString("reasoningEffort","low"),"preferredReasoning",config.optString("preferredReasoningEffort",config.optString("reasoningEffort","low")),"instructions",currentState.optString("personalInstructions"),"stt",getSharedPreferences("pocket-ui",0).getString("voiceEngine","system"),"wake",WakeWordService.enabled(),"wakeAvailable",WakeWordSettings.provisioned(this),"wakeState",WakeWordService.state(),"autonomy",AutonomyStore.enabled(this));
         JSONArray servers=new JSONArray(),stored=credentialsForUi();
         for(int i=0;i<stored.length();i++){JSONObject server=stored.getJSONObject(i);servers.put(json("id",server.optString("id"),"name",server.optString("name"),"url",server.optString("url"),"authMode",server.optString("authMode"),"enabled",server.optBoolean("enabled")));}
         JSONObject result=json("state",currentState,"preferences",prefs,"connection",webStatus(),"servers",servers,"voiceActive",SubscriptionVoiceService.isActive());
@@ -1019,12 +1028,12 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
         switch(action) {
             case "permissions" -> permissions();case "microphone" -> requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO},111);case "accessibility" -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
             case "notifications" -> startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));case "displays" -> enableVirtualDisplays();
-            case "assistant" -> chooseAssistant();case "wake-on" -> enableWakeWord();case "wake-off" -> startService(new Intent(this,WakeWordService.class).setAction(WakeWordService.ACTION_DISABLE));
+            case "assistant" -> chooseAssistant();case "wake-on" -> enableWakeWord();case "wake-off" -> WakeWordService.disableImmediately(this);
             case "battery" -> startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
             case "exact-alarms" -> startActivity(new Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,Uri.parse("package:"+getPackageName())));
             case "advanced" -> {showAllSettings=true;settings();}
             case "activity-advanced" -> autonomyActivity();
-            case "stop-all" -> {AutonomyStore.requestEnabled(this,false,error->runOnUiThread(()->toast("Could not pause automation")));RuntimeHost runtime=RuntimeOwner.peekHost();if(runtime!=null)runtime.dispatch(json("action","stop_all"));if(AgentService.isRunning())startService(new Intent(this,AgentService.class).setAction(AgentService.ACTION_STOP));}
+            case "stop-all" -> {WakeWordService.disableImmediately(this);AutonomyStore.requestEnabled(this,false,error->runOnUiThread(()->toast("Could not pause automation")));RuntimeHost runtime=RuntimeOwner.peekHost();if(runtime!=null)runtime.dispatch(json("action","stop_all"));if(AgentService.isRunning())startService(new Intent(this,AgentService.class).setAction(AgentService.ACTION_STOP));}
             default -> throw new IllegalArgumentException("Unknown phone action");
         }
     }
@@ -1059,7 +1068,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
         new AlertDialog.Builder(this).setTitle("Conversation").setItems(labels, (dialog, which) -> {
             switch (which) {
                 case 0 -> newMainThread(); case 1 -> copyConversation(); case 2 -> searchHistory(); case 3 -> command(json("action", "stop_main"));
-                case 4 -> { AutonomyStore.requestEnabled(this, false, error -> runOnUiThread(() -> toast("Could not pause automation"))); RuntimeHost runtime = RuntimeOwner.peekHost(); if (runtime != null) runtime.dispatch(json("action", "stop_all")); if (AgentService.isRunning()) startService(new Intent(this, AgentService.class).setAction(AgentService.ACTION_STOP)); }
+                case 4 -> { WakeWordService.disableImmediately(this); AutonomyStore.requestEnabled(this, false, error -> runOnUiThread(() -> toast("Could not pause automation"))); RuntimeHost runtime = RuntimeOwner.peekHost(); if (runtime != null) runtime.dispatch(json("action", "stop_all")); if (AgentService.isRunning()) startService(new Intent(this, AgentService.class).setAction(AgentService.ACTION_STOP)); }
                 case 5 -> stopService(new Intent(this, VoiceListeningService.class)); case 6 -> showVoiceChoices(); default -> { }
             }
         }).setNegativeButton("Close", null).show();
@@ -1101,7 +1110,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
                 public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
                     String engine = engines[position]; getSharedPreferences("pocket-ui", 0).edit().putString("voiceEngine", engine).apply(); controls.removeAllViews();
                     if (engine.equals("groq")) { controls.addView(activityMeta("Whisper large v3 turbo · 16 kHz short recordings · review text before sending.")); controls.addView(button("Groq speech key", MainActivity.this::groqKeySettings)); }
-                    else if (engine.equals("deepgram")) { controls.addView(activityMeta("Uses the original live assistant pipeline, including interruption and spoken replies.")); controls.addView(button("Deepgram voice key", MainActivity.this::voiceKeySettings)); controls.addView(button("Enable Hey Jarvis", MainActivity.this::enableWakeWord)); controls.addView(button("Disable Hey Jarvis", () -> startService(new Intent(MainActivity.this, WakeWordService.class).setAction(WakeWordService.ACTION_DISABLE)))); }
+                    else if (engine.equals("deepgram")) { controls.addView(activityMeta("Uses the original live assistant pipeline, including interruption and spoken replies.")); controls.addView(button("Deepgram voice key", MainActivity.this::voiceKeySettings)); }
                     else if (engine.equals("codex")) {
                         try { JSONObject account = new CredentialStore(MainActivity.this).getVoiceCodex(); controls.addView(activityMeta(account.optString("accountId").isEmpty() ? "Voice account not connected" : "Protected ChatGPT voice account connected")); } catch (Exception unavailable) { controls.addView(activityMeta("Protected voice login is unavailable.")); }
                         controls.addView(button("Sign in to ChatGPT for voice", () -> { if (activeWork()) toast("Stop active work before changing voice login"); else signInAccount(true); }));
@@ -1109,7 +1118,8 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
                     } else controls.addView(activityMeta("Uses your installed speech recognizer. No Groq or Deepgram key is required."));
                 }
             });
-            settingsRow(body, "Advanced voice controls", "Hybrid thresholds, calibration, account security & audio troubleshooting", () -> { showAllSettings = true; settings(); });
+            addWakeControls(body);
+            settingsRow(body, "Advanced voice controls", "Hybrid timing, account security & audio troubleshooting", () -> { showAllSettings = true; settings(); });
             settingsRow(body, "Default assistant", "Choose Pocket in Android settings", this::chooseAssistant);
         });
     }
@@ -1504,7 +1514,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
         }));
         String lastVoiceFailure = SubscriptionVoiceFailureStore.lastStatus(this);
         if (!lastVoiceFailure.isEmpty()) panel.addView(text(lastVoiceFailure));
-        panel.addView(text("Voice conversation uses a protected ChatGPT voice login. The assistant button and Hey Jarvis use the existing voice system and Deepgram key."));
+        panel.addView(text("Voice conversation uses a protected ChatGPT voice login. The assistant button uses the existing voice system and Deepgram key. Hey Jarvis is local only."));
         panel.addView(text("Speech-to-text mode"));
         Spinner sttMode = new Spinner(this);
         String[] sttModeNames = {
@@ -1596,42 +1606,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
         });
         panel.addView(text("For better proper-name recognition, Hybrid mode requests Android quality formatting and device-context/contact hints. Android default only deliberately uses the normal system recognizer microphone path instead of Pocket Agent PCM injection. STT mode changes apply to the next voice session."));
         panel.addView(button("Deepgram voice key", this::voiceKeySettings));
-        panel.addView(text("Hey Jarvis runs locally at 16 kHz. The wake-word sensitivity below is saved across restarts and applies immediately to an active listener."));
-        TextView wakeConfidenceLabel = text("");
-        wakeConfidenceLabel.setTextSize(16);
-        panel.addView(wakeConfidenceLabel);
-        SeekBar wakeConfidence = new SeekBar(this);
-        wakeConfidence.setMax(WakeWordSettings.MAX_PERCENT - WakeWordSettings.MIN_PERCENT);
-        wakeConfidence.setProgress(WakeWordSettings.thresholdPercent(this) - WakeWordSettings.MIN_PERCENT);
-        panel.addView(wakeConfidence);
-        TextView thresholdExplanation = text("");
-        panel.addView(thresholdExplanation);
-        java.util.function.IntConsumer updateWakeLabel = percent -> {
-            wakeConfidenceLabel.setText("Hey Jarvis confidence threshold: " + percent + "%");
-            thresholdExplanation.setText(percent < 30
-                ? "Very sensitive · experimental: unrelated speech may activate Pocket Agent"
-                : percent < 65 ? "More sensitive · more wake-ups, but greater false-trigger risk"
-                : percent > 85 ? "Strict · fewer false triggers, but may miss your voice"
-                : "Balanced · higher requires stronger wake-word confidence");
-        };
-        updateWakeLabel.accept(WakeWordSettings.thresholdPercent(this));
-        wakeConfidence.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            @Override public void onProgressChanged(SeekBar bar, int value, boolean fromUser) {
-                int percent = value + WakeWordSettings.MIN_PERCENT;
-                updateWakeLabel.accept(percent);
-                if (fromUser) WakeWordSettings.setThresholdPercent(MainActivity.this, percent);
-            }
-            @Override public void onStartTrackingTouch(SeekBar bar) { }
-            @Override public void onStopTrackingTouch(SeekBar bar) {
-                toast("Hey Jarvis threshold saved: " +
-                    (bar.getProgress() + WakeWordSettings.MIN_PERCENT) + "%");
-            }
-        });
-        panel.addView(button("Reset wake threshold to 75%", () -> {
-            WakeWordSettings.setThresholdPercent(this, WakeWordSettings.DEFAULT_PERCENT);
-            wakeConfidence.setProgress(WakeWordSettings.DEFAULT_PERCENT - WakeWordSettings.MIN_PERCENT);
-            toast("Hey Jarvis threshold reset to 75%");
-        }));
+        addWakeControls(panel);
         CheckBox standardMic = new CheckBox(this);
         standardMic.setText("Use standard microphone for Hey Jarvis (troubleshooting)");
         standardMic.setChecked(WakeWordSettings.standardMicrophone(this));
@@ -1640,15 +1615,6 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
             toast("Microphone source saved. Disable and re-enable Hey Jarvis to apply.");
         });
         panel.addView(standardMic);
-        panel.addView(text("If enrollment repeatedly shows 1–3% confidence, try the standard microphone and compare the signal level shown during enrollment. This helps distinguish poor input audio from a wake model that does not match your speech. Lowering the threshold does not retrain the model."));
-        panel.addView(text("Optional calibration tunes the phrase detector; it does NOT authenticate your identity. The selected speech-to-text engine and the agent start only after detection."));
-        panel.addView(button("Enable Hey Jarvis always-listening", this::enableWakeWord));
-        panel.addView(button("Disable Hey Jarvis", () -> {
-            startService(new Intent(this, WakeWordService.class).setAction(WakeWordService.ACTION_DISABLE));
-            toast("Hey Jarvis disabled");
-        }));
-        panel.addView(button("Calibrate my Hey Jarvis phrase", () ->
-            startActivity(new Intent(this, JarvisEnrollmentActivity.class))));
         panel.addView(button("Allow microphone", () -> requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 103)));
         panel.addView(button("Allow voice notification", () -> {
             if (Build.VERSION.SDK_INT >= 33 &&
@@ -1877,6 +1843,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
         super.onActivityResult(request, result, data);
         if(request==64001&&pocketUi!=null){pocketUi.fileResult(result,data);return;}
         if (request == DICTATE_MESSAGE) {
+            WakeWordService.resumeAfter(SYSTEM_DICTATION);
             if (result == RESULT_OK && data != null) {
                 java.util.ArrayList<String> lines = data.getStringArrayListExtra(android.speech.RecognizerIntent.EXTRA_RESULTS);
                 if (lines != null && !lines.isEmpty()) { input.setText(lines.get(0)); input.requestFocus(); toast("Voice text added. Review it before sending."); }
@@ -1968,10 +1935,11 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
         if (engine.equals("groq")) { startGroqDictation(); return; }
         if (engine.equals("system")) {
             try {
+                WakeWordService.pauseFor(SYSTEM_DICTATION);
                 startActivityForResult(new Intent(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
                     .putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE_MODEL, android.speech.RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                     .putExtra(android.speech.RecognizerIntent.EXTRA_PROMPT, "Speak to Pocket"), DICTATE_MESSAGE);
-            } catch (android.content.ActivityNotFoundException unavailable) { toast("No system speech recognizer is installed. Choose another speech engine in settings."); }
+            } catch (RuntimeException unavailable) { WakeWordService.resumeAfter(SYSTEM_DICTATION); toast("No system speech recognizer is installed. Choose another speech engine in settings."); }
             return;
         }
         try {
@@ -1979,22 +1947,36 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
             startForegroundService(new Intent(this, VoiceListeningService.class).setAction(VoiceListeningService.ACTION_START));
         } catch (RuntimeException unavailable) { toast("Unable to start voice. Check your voice key and microphone permission."); }
     }
+    private void addWakeControls(LinearLayout body) {
+        boolean available = WakeWordSettings.provisioned(this);
+        body.addView(text(available ? WakeWordSettings.PRIVACY : WakeWordSettings.UNAVAILABLE));
+        if (available) body.addView(button("Enable Hey Jarvis (RS1)", this::enableWakeWord));
+        body.addView(button("Disable Hey Jarvis", () -> WakeWordService.disableImmediately(this)));
+    }
+
     private void enableWakeWord() {
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 108);
-            return;
-        }
-        boolean configured;
-        try { configured = new VoiceCredentialStore(this).configured(); }
-        catch (RuntimeException unreadable) {
-            toast("Stored Deepgram key is unavailable; re-enter your voice key"); return;
-        }
-        if (!configured) { toast("Configure Deepgram voice key first"); return; }
-        try {
-            startForegroundService(new Intent(this, WakeWordService.class)
-                .setAction(WakeWordService.ACTION_ENABLE));
-            toast("Hey Jarvis enabled");
-        } catch (RuntimeException denied) { toast("Android denied background listening"); }
+        if (!WakeWordSettings.provisioned(this)) { toast(WakeWordSettings.UNAVAILABLE); return; }
+        new AlertDialog.Builder(this).setTitle("Enable Jarvis 1 (RS1)?")
+            .setMessage(WakeWordSettings.PRIVACY + " This experimental detector can misfire. "
+                + "You can stop it from the notification.")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Enable", (dialog, which) -> requestWakePermissions()).show();
+    }
+
+    private void requestWakePermissions() {
+        java.util.ArrayList<String> needed = new java.util.ArrayList<>();
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
+            needed.add(Manifest.permission.RECORD_AUDIO);
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+            needed.add(Manifest.permission.POST_NOTIFICATIONS);
+        if (!needed.isEmpty()) requestPermissions(needed.toArray(new String[0]), 108);
+        else startLocalWake();
+    }
+
+    private void startLocalWake() {
+        try { WakeWordService.start(this); }
+        catch (RuntimeException denied) { toast("Android denied background listening"); }
     }
 
     private void disconnectVoiceAccount(AlertDialog settingsDialog) {
@@ -2021,8 +2003,14 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
             else toast("Microphone permission is required for voice");
         }
         if (requestCode == 108) {
-            if (results.length != 0 && results[0] == PackageManager.PERMISSION_GRANTED) enableWakeWord();
-            else toast("Microphone permission is required for Hey Jarvis");
+            if (results.length == 0) return;
+            for (int result : results) {
+                if (result != PackageManager.PERMISSION_GRANTED) {
+                    toast("Hey Jarvis needs microphone access and a visible notification");
+                    return;
+                }
+            }
+            startLocalWake();
         }
     }
 

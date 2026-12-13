@@ -1,142 +1,244 @@
 package dev.pocket.agent;
 
-import android.content.Context;
-import android.content.res.AssetManager;
-import ai.onnxruntime.OnnxTensor;
-import ai.onnxruntime.OrtEnvironment;
-import ai.onnxruntime.OrtException;
-import ai.onnxruntime.OrtSession;
-import java.io.File;
-import java.io.FileOutputStream;
+import static dev.pocket.agent.Rs1Layers.*;
+import static dev.pocket.agent.Rs1Layers.Activation.*;
+
+import java.io.DataInputStream;
+import java.io.IOException;
 import java.io.InputStream;
-import java.nio.FloatBuffer;
-import java.util.ArrayDeque;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
 
 /**
- * Java port of the openWakeWord 0.6 streaming ONNX preprocessor. The three pretrained
- * models execute on one inference thread at 80 ms intervals; no network or LLM runs here.
+ * Jarvis 1 (RS1) / Spring 115, JCH1 pack v1. Single-use, single-thread streaming detector.
+ * No Android, filesystem, network or recorder dependencies; the only output is a local event.
  */
 final class JarvisDetector implements AutoCloseable {
-    static final int SAMPLE_RATE = 16000;
-    static final int FRAME_SAMPLES = 1280;
-    static final float DEFAULT_THRESHOLD = 0.75f;
-    static final int FEATURE_COUNT = 16 * 96;
+    static final int SAMPLE_RATE = 16_000, BLOCK = 640, PACK_SIZE = 1_847_204;
+    private static final String PIN = "845f48f7fb2fc642a69c272123485da8cf5034c111bd5d1dbed643ab04cfef58";
+    private final Rs1Frontend frontend;
+    private final Rs1Gate gate = new Rs1Gate();
+    private final Op[] flow, relay, router, verifier, clippedVerifier, encoder, image, context, bridge, head;
+    private final float shift;
+    private final float[] embedding = new float[96], stereo = new float[80], channelsFirst = new float[160];
+    private final float[][] levels = new float[76][18];
+    private final float[] summary = new float[72];
+    // Saturation flags only, never a replay buffer.
+    private final byte[] clipped = new byte[12_800];
+    private final short[] frame = new short[Rs1Frontend.FRAME];
+    private int clippedCount, clippedNext, levelNext, filled;
+    private long samples, acousticFrames, embeddingFrames, fusionFrames;
+    private boolean closed;
 
-    private final OrtEnvironment environment;
-    private final OrtSession mel, embedding, wake;
-    private final ArrayDeque<float[]> melHistory = new ArrayDeque<>(76);
-    private final ArrayDeque<float[]> features = new ArrayDeque<>(16);
-    private final float[] history = new float[1760];
-    private float[] recentFeatures = new float[FEATURE_COUNT];
-    private int frames;
-    private float lastScore;
-
-    JarvisDetector(Context context) throws Exception {
-        environment = OrtEnvironment.getEnvironment();
-        OrtSession melCreated = null, embeddingCreated = null, wakeCreated = null;
-        try (OrtSession.SessionOptions options = new OrtSession.SessionOptions()) {
-            options.setInterOpNumThreads(1);
-            options.setIntraOpNumThreads(1);
-            options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT);
-            melCreated = environment.createSession(assetFile(context, "melspectrogram.onnx").getAbsolutePath(), options);
-            embeddingCreated = environment.createSession(assetFile(context, "embedding_model.onnx").getAbsolutePath(), options);
-            wakeCreated = environment.createSession(assetFile(context, "hey_jarvis_v0.1.onnx").getAbsolutePath(), options);
-        } catch (Exception failed) {
-            for (OrtSession session : new OrtSession[]{wakeCreated, embeddingCreated, melCreated}) {
-                if (session == null) continue;
-                try { session.close(); } catch (Exception cleanup) { failed.addSuppressed(cleanup); }
+    static ByteBuffer verified(InputStream input) throws IOException {
+        byte[] bytes = new byte[PACK_SIZE];
+        new DataInputStream(input).readFully(bytes);
+        if (input.read() != -1) throw new IOException("Oversize RS1 pack");
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(bytes);
+            for (int i = 0; i < digest.length; i++) {
+                int expected = Integer.parseInt(PIN.substring(i * 2, i * 2 + 2), 16);
+                if ((digest[i] & 255) != expected) throw new IOException("Wrong RS1 pack");
             }
-            throw failed;
+        } catch (NoSuchAlgorithmException unavailable) {
+            throw new IOException(unavailable);
         }
-        mel = melCreated;
-        embedding = embeddingCreated;
-        wake = wakeCreated;
-        reset();
+        // The pin covers the complete pack, including its 32-byte internal checksum.
+        return ByteBuffer.wrap(bytes, 0, PACK_SIZE - 32).order(ByteOrder.LITTLE_ENDIAN);
     }
 
-    void reset() {
-        melHistory.clear();
-        features.clear();
-        frames = 0;
-        lastScore = 0;
-        Arrays.fill(history, 0f);
-        for (int i = 0; i < 76; i++) {
-            float[] initial = new float[32];
-            Arrays.fill(initial, 1f);
-            melHistory.addLast(initial);
-        }
-        for (int i = 0; i < 16; i++) features.addLast(new float[96]);
+    JarvisDetector(InputStream input) throws IOException {
+        ByteBuffer pack = verified(input);
+        if (pack.getInt() != 0x3148434a || pack.getInt() != 1 || pack.getInt() != 2
+                || pack.getFloat() != Rs1Gate.CUTOFF) throw new IOException("Unsupported RS1 policy");
+        shift = pack.getFloat();
+        frontend = new Rs1Frontend(pack);
+        flow = quantizedPath(pack);
+        relay = quantizedPath(pack);
+        router = new Op[] {
+            new Temporal(pack, 72, 48, 1, 1, 1, false, SILU),
+            new Temporal(pack, 48, 48, 3, 1, 1, false, SILU),
+            new Temporal(pack, 48, 32, 3, 1, 3, false, SILU),
+            new Temporal(pack, 32, 3, 1, 1, 1, false, LINEAR)
+        };
+        verifier = verificationPath(pack);
+        clippedVerifier = verificationPath(pack);
+        if (pack.getInt() != 0x454d4948) throw new IOException("Missing RS1 head");
+        frontend.readEmbeddingFilters(pack);
+        encoder = speechEncoder(pack);
+        image = new Op[] {
+            new Spectral(pack, 2, 12, 40, 5, 5, 2, 2, Stage.HEAD),
+            new Spectral(pack, 12, 24, 20, 3, 3, 2, 2, Stage.HEAD),
+            new Spectral(pack, 24, 32, 10, 1, 3, 1, 2, Stage.HEAD)
+        };
+        context = new Op[] {
+            new Temporal(pack, 160, 96, 1, 1, 1, false, NORM_SILU),
+            residual(pack, 96, 1), residual(pack, 96, 2), residual(pack, 96, 4)
+        };
+        Op late = residual(pack, 96, 8);
+        bridge = new Op[] {
+            new Temporal(pack, 96, 80, 1, 1, 1, false, SILU),
+            new Temporal(pack, 80, 96, 1, 1, 1, false, LINEAR)
+        };
+        head = new Op[] {late, new Temporal(pack, 96, 4, 1, 1, 1, false, LINEAR)};
+        if (pack.hasRemaining()) throw new IOException("Unexpected RS1 graph size");
+
+        // Align the 80 ms speech embedding to the 40 ms classifier before opening the mic.
+        for (int i = 0; i < 77; i++) encode();
+        short[] silence = new short[BLOCK];
+        for (int i = 0; i < 40; i++) accept(silence, BLOCK);
+        samples = 0;
     }
 
-    private static synchronized File assetFile(Context context, String name) throws Exception {
-        File dest = new File(new File(context.getFilesDir(), "wake-models"), name);
-        if (dest.exists() && dest.length() > 10000) return dest;
-        File directory = dest.getParentFile();
-        if (!directory.exists() && !directory.mkdirs()) throw new IllegalStateException("Model directory unavailable");
-        File temp = new File(directory, name + ".copying");
-        try (InputStream in = context.getAssets().open("wakeword/" + name);
-             FileOutputStream output = new FileOutputStream(temp)) {
-            byte[] bytes = new byte[16 * 1024];
-            for (int n; (n = in.read(bytes)) != -1;) output.write(bytes, 0, n);
-            output.getFD().sync();
-        }
-        if (!temp.renameTo(dest)) throw new IllegalStateException("Cannot install local wake-word model");
-        return dest;
+    private static Op[] quantizedPath(ByteBuffer pack) {
+        Op[] path = new Op[8];
+        for (int i = 0; i < path.length; i++) path[i] = Temporal.quantized(pack);
+        return path;
     }
 
-    float process(short[] pcm) throws OrtException {
-        if (pcm.length != FRAME_SAMPLES) throw new IllegalArgumentException("Expected 80 ms PCM16");
-        System.arraycopy(history, FRAME_SAMPLES, history, 0, history.length - FRAME_SAMPLES);
-        for (int i = 0; i < pcm.length; i++) history[history.length - FRAME_SAMPLES + i] = pcm[i];
-
-        try (OnnxTensor input = OnnxTensor.createTensor(environment, FloatBuffer.wrap(history),
-                new long[]{1, history.length});
-             OrtSession.Result result = mel.run(java.util.Collections.singletonMap("input", input))) {
-            float[][][][] spec = (float[][][][]) result.get(0).getValue();
-            for (int i = 0; i < spec[0][0].length; i++) {
-                float[] transformed = new float[32];
-                for (int j = 0; j < 32; j++) transformed[j] = spec[0][0][i][j] / 10f + 2f;
-                melHistory.addLast(transformed);
-                melHistory.removeFirst();
-            }
-        }
-
-        float[] melInput = new float[76 * 32];
-        int i = 0;
-        for (float[] row : melHistory) for (float value : row) melInput[i++] = value;
-        try (OnnxTensor input = OnnxTensor.createTensor(environment, FloatBuffer.wrap(melInput),
-                new long[]{1, 76, 32, 1});
-             OrtSession.Result result = embedding.run(java.util.Collections.singletonMap("input_1", input))) {
-            float[][][][] vectors = (float[][][][]) result.get(0).getValue();
-            float[] vec = vectors[0][0][0];
-            features.addLast(vec.clone());
-            features.removeFirst();
-        }
-
-        i = 0;
-        for (float[] row : features) for (float value : row) recentFeatures[i++] = value;
-        try (OnnxTensor input = OnnxTensor.createTensor(environment, FloatBuffer.wrap(recentFeatures),
-                new long[]{1, 16, 96});
-             OrtSession.Result result = wake.run(java.util.Collections.singletonMap("x.1", input))) {
-            float[][] prediction = (float[][]) result.get(0).getValue();
-            lastScore = ++frames <= 5 ? 0 : prediction[0][0];
-        }
-        return lastScore;
+    private static Op residual(ByteBuffer pack, int channels, int dilation) {
+        return new Temporal(pack, channels, channels, 3, 1, dilation, true, NORM_SILU);
     }
 
-    float[] featureSnapshot() { return recentFeatures.clone(); }
-    float lastScore() { return lastScore; }
+    private static Op[] verificationPath(ByteBuffer pack) {
+        return new Op[] {
+            new Temporal(pack, 80, 64, 5, 2, 1, false, NORM_SILU),
+            new Temporal(pack, 64, 80, 3, 2, 1, false, NORM_SILU),
+            residual(pack, 80, 1), residual(pack, 80, 2),
+            residual(pack, 80, 4), residual(pack, 80, 8),
+            new Temporal(pack, 80, 4, 1, 1, 1, false, LINEAR)
+        };
+    }
 
-    @Override public void close() throws OrtException {
-        OrtException failure=null;
-        for(OrtSession session:new OrtSession[]{wake,embedding,mel}) {
-            try {session.close();}
-            catch(OrtException problem) {
-                if(failure==null)failure=problem;
-                else failure.addSuppressed(problem);
+    private static Op[] speechEncoder(ByteBuffer pack) {
+        Op[] path = new Op[25];
+        int next = 0, channels = 1, bins = 32;
+        for (int i = 0; i < 20; i++) {
+            int out = Math.min(96, 24 * (1 + (i + 1) / 4));
+            int time = i % 2 == 0 || i == 19 ? 3 : 1;
+            int frequency = i == 0 || (i % 2 == 1 && i != 19) ? 3 : 1;
+            Stage stage = i == 0 ? Stage.FIRST : i == 19 ? Stage.LAST : Stage.HIDDEN;
+            path[next++] = new Spectral(pack, channels, out, bins, time, frequency, 1, 1, stage);
+            channels = out;
+            if (i % 4 == 2) {
+                path[next++] = new MaxPool(out, bins, i % 8 == 2);
+                bins /= 2;
             }
         }
-        if(failure!=null)throw failure;
+        return path;
+    }
+
+    /** Accept any partial mono PCM16 read. The caller owns and clears the input array. */
+    boolean accept(short[] pcm, int count) {
+        if (closed) throw new IllegalStateException("Detector closed");
+        if (count < 0 || count > pcm.length) throw new IllegalArgumentException("Invalid PCM length");
+        boolean fired = false;
+        for (int i = 0; i < count; i++) {
+            short x = pcm[i];
+            frame[filled++] = x;
+            samples++;
+            byte rail = (byte) (x == Short.MIN_VALUE || x == Short.MAX_VALUE ? 1 : 0);
+            clippedCount += rail - clipped[clippedNext];
+            clipped[clippedNext] = rail;
+            if (++clippedNext == clipped.length) clippedNext = 0;
+            if (filled == frame.length) {
+                fired |= tick();
+                filled -= Rs1Frontend.HOP;
+                System.arraycopy(frame, Rs1Frontend.HOP, frame, 0, filled);
+            }
+        }
+        return fired;
+    }
+
+    private void encode() {
+        float[] next = run(encoder, frontend.embeddingInput);
+        if (next != null) {
+            normalize(next, embedding, null, null);
+            embeddingFrames++;
+        }
+    }
+
+    private boolean tick() {
+        boolean ready = frontend.extract(frame);
+        encode();
+        if (!ready) return false;
+        long index = acousticFrames++;
+        float[] features = frontend.acousticInput;
+        collectLevels(features);
+        float[] mixture = index >= 112 && index % 4 == 0 ? route() : null;
+        float[] detail = index >= 16 ? fuse(features) : null;
+        float[] base = run(flow, features), noisy = run(relay, features);
+        float[] verify = index >= 16 ? run(verifier, features) : null;
+        float[] overload = index >= 16 ? run(clippedVerifier, features) : null;
+        if (base == null) return false;
+        if (mixture == null || detail == null || noisy == null || verify == null || overload == null)
+            throw new IllegalStateException("RS1 stream alignment lost");
+
+        float prior = base[0] + (noisy[0] - 0.7f - base[0]) * (0.035f + 0.93f * logistic(mixture[0]));
+        float score = prior + 3.8f * (float) Math.tanh(verify[0] / 3.8f);
+        if (clippedCount > 16) {
+            float ratio = Math.min(1f, (clippedCount - 16) / 112f);
+            float alternate = 3.1f * (float) Math.tanh(prior / 6f)
+                + 7.5f * (float) Math.tanh(overload[0] / 5.5f);
+            score += ratio * ratio * (3 - 2 * ratio) * (alternate + shift - score);
+        }
+        float headScore = 0.75f * detail[0] + 0.17f * (detail[1] - detail[2]) + 0.11f * detail[3];
+        float probability = logistic(0.62f * Math.max(-7f, Math.min(8f, score)) + 0.55f * headScore);
+        return gate.accept(samples, probability);
+    }
+
+    private float[] fuse(float[] features) {
+        for (int i = 0; i < 40; i++) {
+            stereo[2 * i] = features[i];
+            stereo[2 * i + 1] = features[i + 40];
+        }
+        float[] grid = run(image, stereo);
+        if (grid == null) return null;
+        for (int i = 0; i < grid.length; i++) channelsFirst[(i % 32) * 5 + i / 32] = grid[i];
+        float[] local = run(context, channelsFirst);
+        if (local == null) return null;
+        if (embeddingFrames != 13 + fusionFrames / 2) throw new IllegalStateException("RS1 clock mismatch");
+        fusionFrames++;
+        float[] semantic = run(bridge, embedding);
+        for (int i = 0; i < local.length; i++) local[i] += semantic[i];
+        return run(head, local);
+    }
+
+    private void collectLevels(float[] features) {
+        float[] row = levels[levelNext];
+        levelNext = (levelNext + 1) % levels.length;
+        for (int i = 0; i < 16; i++) {
+            float band = 0;
+            for (int k = 0; k < 5; k++) band += features[i * 5 + k];
+            row[i] = band * 0.2f;
+        }
+        double energy = 0;
+        for (short sample : frame) energy += (double) sample * sample;
+        double logPower = Math.log(Math.max(1e-10, energy / (frame.length * 32768.0 * 32768.0)));
+        row[16] = (float) Math.min(2, Math.max(-2, logPower * 0.18 + 2.2));
+        row[17] = row[16] * row[16];
+    }
+
+    private float[] route() {
+        for (int band = 0; band < 18; band++) {
+            float total = 0;
+            for (int age = 1; age <= levels.length; age++) {
+                total += levels[(levelNext + levels.length - age) % levels.length][band];
+                if (age == 4) summary[band] = total / 4;
+                if (age == 24) summary[band + 18] = total / 24;
+            }
+            summary[band + 36] = summary[band + 18] - total / levels.length;
+            summary[band + 54] = summary[band] - summary[band + 18];
+        }
+        return run(router, summary);
+    }
+
+    @Override public void close() {
+        closed = true;
+        Arrays.fill(frame, (short) 0);
+        Arrays.fill(clipped, (byte) 0);
     }
 }

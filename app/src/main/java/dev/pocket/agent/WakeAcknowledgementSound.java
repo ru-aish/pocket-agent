@@ -5,7 +5,7 @@ import android.media.AudioAttributes;
 import android.media.SoundPool;
 import android.util.Log;
 
-/** Short local earcon used to confirm that the Hey Jarvis wake handoff succeeded. */
+/** Short local earcon used to acknowledge a local match without starting a voice service. */
 final class WakeAcknowledgementSound implements AutoCloseable {
     private SoundPool pool;
     private final int soundId;
@@ -40,7 +40,6 @@ final class WakeAcknowledgementSound implements AutoCloseable {
                 Log.w("JarvisWake", "Wake acknowledgement sound could not start");
                 return false;
             }
-            Log.i("JarvisWake", "Wake acknowledgement sound played");
             return true;
         } catch (RuntimeException unavailable) {
             Log.w("JarvisWake", "Wake acknowledgement sound unavailable", unavailable);
