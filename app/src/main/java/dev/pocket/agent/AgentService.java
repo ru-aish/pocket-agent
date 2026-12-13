@@ -102,6 +102,10 @@ public final class AgentService extends Service {
             turn.end("Pocket is not ready. Re-enable Hey Jarvis.");
             return;
         }
+        // Recover the existing runtime before a fresh submission, never replay an
+        // already-dispatched utterance. The turn may be withdrawn during recovery.
+        if (!turn.active()) return;
+        if (service.host.terminalFailure()) service.startup = service.host.recover();
         service.startup.whenComplete((ignored, failure) -> service.main.post(() -> {
             if (!turn.active()) return;
             if (failure != null || service != instance || service.stopping) {

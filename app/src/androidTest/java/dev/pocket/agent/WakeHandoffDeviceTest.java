@@ -77,6 +77,7 @@ public final class WakeHandoffDeviceTest {
             return true;
         }
         @Override public void turnStatus(WakeTurn candidate, String message) { }
+        @Override public void systemReady(WakeTurn candidate) { assertSame(current, candidate); }
         @Override public void settled(WakeTurn candidate, String reason) {
             assertSame(current, candidate);
             failure = reason;
@@ -174,13 +175,21 @@ public final class WakeHandoffDeviceTest {
             });
             test.assertReply(inst);
             waitUntil(() -> test.current == null);
+            // Also exercise foreground-runtime delivery with the Activity in the
+            // background on clean CI. The actual listener requires a private pack.
+            inst.runOnMainSync(() -> assertTrue(activity.moveTaskToBack(true)));
+            waitUntil(() -> !activity.hasWindowFocus() && AgentService.isRunning());
             Offline second = new Offline(app);
+            Rs1Gate rearmed = new Rs1Gate();
+            assertFalse(rearmed.accept(640, 1f));
+            assertTrue(rearmed.accept(1280, 1f));
             inst.runOnMainSync(() -> {
                 second.matched(WakeRoute.GROQ);
                 second.current.released();
             });
             second.assertReply(inst);
             waitUntil(() -> second.current == null);
+            assertFalse(activity.hasWindowFocus());
             // Ending a turn during capture fences a late result; silence cannot submit either.
             inst.runOnMainSync(() -> {
                 test.matched(WakeRoute.GROQ);

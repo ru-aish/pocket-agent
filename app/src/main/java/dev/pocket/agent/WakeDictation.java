@@ -28,7 +28,7 @@ class WakeDictation implements AgentService.Observer, AutoCloseable {
     final void start() {
         if (phase != Phase.NEW || !turn.active()) return;
         phase = Phase.CAPTURE;
-        turn.status("Listening · " + turn.route.label);
+        turn.status(turn.route == WakeRoute.SYSTEM ? "Preparing Android speech" : "Listening · " + turn.route.label);
         if (turn.active()) recognize();
     }
 
@@ -45,7 +45,12 @@ class WakeDictation implements AgentService.Observer, AutoCloseable {
             groq.start();
         } else {
             system = new AndroidDefaultSpeechRecognizer(context, new AndroidDefaultSpeechRecognizer.Callback() {
-                @Override public void onReady() { }
+                private boolean ready;
+                @Override public void onReady() {
+                    if (phase != Phase.CAPTURE || ready) return;
+                    ready = true;
+                    turn.systemReady();
+                }
                 @Override public void onSpeechStarted() { }
                 @Override public void onSpeechEnded() { }
                 @Override public void onPartial(String partial) { /* Never submit speculative words. */ }

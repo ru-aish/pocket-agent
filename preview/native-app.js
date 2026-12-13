@@ -96,7 +96,7 @@ function syncLocalWake({wake, wakeAvailable, wakeState}) {
  check.checked=!!wake;
  check.disabled=!wakeAvailable&&!wake;
  check.closest('label').querySelector('small').textContent=wakeAvailable||wake
-  ? (wakeState||'Off')+' · Detection stays on this phone. When enabling, choose Start voice for hands-free requests or Sound only.'
+  ? (wakeState||'Off')+' · Detection stays on this phone.'+(wake?'':' Choose Start voice for hands-free requests or Sound only.')
   : 'Unavailable · This build has no local model.';
 }
 function foot(body){const status=el('p','settings-save-status','Preferences stay on this phone');status.setAttribute('role','status');body.append(status,el('p','settings-preview-note','Pocket Agent · Credentials protected by Android Keystore.'));}

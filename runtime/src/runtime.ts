@@ -34,7 +34,7 @@ const durableTail=(messages:any[],maxBytes:number)=>{
   }
   return system?[system,...kept]:kept;
 };
-// This visible origin marker also survives Android's plain-text history archive.
+// Display only. The separate wakeOrigin flag survives checkpoints and the Android archive.
 const WAKE_PREFIX='[Hands-free · unverified speech] ';
 const textMessages=(messages:any[],sanitize=(text:string)=>text)=>messages.filter(m=>m.role==='user'||m.role==='assistant').map((m,i)=>({id:`${m.timestamp}-${i}`,role:m.role,...(m.inputSource?{inputSource:m.inputSource}:{}),text:messageText(m)||(m.stopReason==='error'?`Request failed: ${sanitize(m.errorMessage??'Provider request failed')}`:''),timestamp:m.timestamp,...(m.stopReason?{stopReason:m.stopReason}:{}),...(m.errorMessage?{error:sanitize(m.errorMessage)}:{})})).filter(m=>m.text);
 const normalizeMode=(mode:string)=>mode==='api-key'?'openai':mode==='codex-relay'||mode==='codexRelay'?'codex':mode;
@@ -269,18 +269,20 @@ export class PocketRuntime {
     if(owner==='main')session.agent.transformContext=async messages=>{
       // Keep wake conversations in the visible chat without replaying either
       // side as instructions to a later tool-capable turn, even after reopening.
-      let automatic=false;
       return messages.flatMap((message:any)=>{
-        if(message.role==='system')return [message];
-        if(message.role==='user')automatic=messageText(message).startsWith(WAKE_PREFIX);
-        if(!automatic)return [message];
+        if(message.wakeOrigin!==true)return [message];
         if(!this.wakeReply)return [];
         if(message.role!=='user')return [message];
-        return [{...message,content:[{type:'text',text:messageText(message).slice(WAKE_PREFIX.length)}]}];
+        const text=messageText(message);
+        return [{...message,content:[{type:'text',text:text.startsWith(WAKE_PREFIX)?text.slice(WAKE_PREFIX.length):text}]}];
       });
     };
     session.subscribe(event=>{
-      if(event.type==='message_end')this.coalesce();
+      if(event.type==='message_end'){
+        // Tag the response itself: a truncated archive may omit the initiating user message.
+        if(owner==='main'&&this.wakeReply&&event.message.role==='assistant')event.message.wakeOrigin=true;
+        this.coalesce();
+      }
       if(event.type==='agent_end')session.dropPriorImages();
       if(event.type==='tool_execution_start')this.emit({type:'log',owner,tool:event.toolName,message:'Tool started'});
       if(event.type==='tool_execution_end')this.emit({type:'log',owner,tool:event.toolName,message:event.isError?'Tool failed':'Tool finished'});
@@ -442,7 +444,7 @@ export class PocketRuntime {
         }
         this.busy=true;this.mainInterrupted=false;this.lastError=null;this.mainTurns++;
         this.speakingTurn=typeof item.voiceSessionId==='string'&&/^[a-f0-9-]{36}$/.test(item.voiceSessionId)?item.voiceSessionId:null;
-        this.main.agent.state.messages=[...this.main.messages,{role:'user',content:[{type:'text',text:item.wakeOrigin===true?WAKE_PREFIX+prompt:prompt}],timestamp:Date.now(),...(item.type==='user'?{inputSource:item.inputSource==='voice'?'voice':'typed'}:{})}];
+        this.main.agent.state.messages=[...this.main.messages,{role:'user',content:[{type:'text',text:item.wakeOrigin===true?WAKE_PREFIX+prompt:prompt}],timestamp:Date.now(),...(item.wakeOrigin===true?{wakeOrigin:true}:{}),...(item.type==='user'?{inputSource:item.inputSource==='voice'?'voice':'typed'}:{})}];
         this.wakeReply=item.wakeOrigin===true;
         if(this.wakeReply)this.configureSessionTools(this.main);
         this.injectMemory(this.main,'main',prompt);
@@ -451,7 +453,10 @@ export class PocketRuntime {
         if(!this.save()) {
           this.main.agent.state.messages=previousMessages;
           this.mainTurns=previousTurns;this.mainInterrupted=previousInterrupted;this.speakingTurn=previousSpeaking;
-          this.busy=false;this.inbox.unshift(item);
+          this.busy=false;
+          // A failed one-shot voice submission is not a durable retry request.
+          if(item.wakeOrigin===true)this.emit({type:'voice_error',sessionId:item.voiceSessionId,error:'Could not save this voice request'});
+          else this.inbox.unshift(item);
           if(deliveredAdded)this.delivered.delete(item.key);
           if(completion)(completion.g.receipts as any).model=receiptBefore;
           this.deliveryTransaction=false;
@@ -588,7 +593,7 @@ export class PocketRuntime {
       } else if(cmd.action==='prepare_shutdown') {
         void this.prepareShutdown();
       } else if(cmd.action==='send') {
-        if(cmd.wakeOrigin===true&&(cmd.conversationId||this.busy||this.inbox.length||this.mainPaused
+        if(cmd.wakeOrigin===true&&(cmd.inputSource!=='voice'||cmd.conversationId||this.busy||this.inbox.length||this.mainPaused||this.stoppingAll
             ||typeof cmd.voiceSessionId!=='string'||!/^[a-f0-9-]{36}$/.test(cmd.voiceSessionId)))
           throw Error('Pocket is already working or paused; continue in chat');
         this.titleRequest?.abort();
@@ -730,7 +735,10 @@ export class PocketRuntime {
           const archived=this.call('history.resume_main',{threadId:cmd.threadId});
           if(!Array.isArray(archived?.messages)||!archived.messages.length)throw new Error('Saved conversation is unavailable');
           const model=modelFor(this.config,this.credentials);
-          const restored=archived.messages.map((message:{role:string,text:string,timestamp:number})=>message.role==='user'?{role:'user',content:message.text,timestamp:message.timestamp}:{role:'assistant',content:[{type:'text',text:message.text}],api:model.api,provider:model.provider,model:model.id,stopReason:'stop',timestamp:message.timestamp,usage:{input:0,output:0,cacheRead:0,cacheWrite:0,totalTokens:0,cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}}});
+          const restored=archived.messages.map((message:{role:string,text:string,timestamp:number,wakeOrigin?:boolean})=>{
+            const origin=message.wakeOrigin===true?{wakeOrigin:true}:{};
+            return message.role==='user'?{role:'user',content:message.text,timestamp:message.timestamp,...origin}:{role:'assistant',content:[{type:'text',text:message.text}],api:model.api,provider:model.provider,model:model.id,stopReason:'stop',timestamp:message.timestamp,...origin,usage:{input:0,output:0,cacheRead:0,cacheWrite:0,totalTokens:0,cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}}};
+          });
           this.deliveryTransaction=true;
           try{if(!this.save())throw new Error('Unable to save the current chat');this.inbox=[];this.main.dispose();this.mainThreadId=cmd.threadId;this.main=this.createSession('main',undefined,restored);this.mainPaused=false;this.mainInterrupted=false;this.mainTurns=restored.filter((message:{role:string})=>message.role==='user').length;this.lastError=null;this.observationPending=[];}finally{this.deliveryTransaction=false;}
           for(const conversation of this.runtime.listConversations()){const generation=conversation.generations.at(-1)!;if(!conversation.parentConversationId&&generation.status.kind==='done'&&this.runtime.isModelSubscribed({conversationId:conversation.conversationId,generation:generation.generation})&&!generation.receipts.model)this.enqueueCompletion(conversation.conversationId,generation.generation);}

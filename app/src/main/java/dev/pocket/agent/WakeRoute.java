@@ -34,7 +34,7 @@ enum WakeRoute {
         return label + ". " + (this == CODEX
             ? "Your first command connects live audio with recent chat and task context until Disconnect or two minutes."
             : "One request and a spoken reply, then back to local listening.")
-            + " Speech and replies may go online. Your configured agent gets the transcript automatically, "
+            + " Speak after the cue. Speech and replies may go online. Your configured agent gets the transcript automatically, "
             + "without review. Starts Pocket. Anyone nearby or a false wake can send a request and hear replies "
             + "from your chat, even when locked. For actions, use manual chat.";
     }

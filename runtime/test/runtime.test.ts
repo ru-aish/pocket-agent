@@ -50,6 +50,13 @@ test('automatic voice speaks through Pi with no tools and restores manual access
  assert.ok(runtime.state().messages.some((m:any)=>m.text.includes('unverified speech')));
  const visibleToTools=await main.agent.transformContext!(main.messages);
  assert.ok(!visibleToTools.some((m:any)=>m.role!=='system'&&messageText(m).includes('Hello from the room')));
+ const wakeMessages=main.messages.filter((m:any)=>m.wakeOrigin);
+ assert.deepEqual(wakeMessages.map((m:any)=>m.role),['user','assistant']);
+ const typed={role:'user',inputSource:'typed',content:'[Hands-free · unverified speech] typed example',timestamp:1};
+ const voice={...typed,inputSource:'voice'};
+ assert.deepEqual(await main.agent.transformContext!([wakeMessages[1],typed,voice] as any),[typed,voice]);
+ const restored=new PocketRuntime(bridge);
+ assert.ok(!((await restored.main.agent.transformContext!(restored.main.messages)).some((m:any)=>m.wakeOrigin)));
  main.continue=run;
  command(runtime,{action:'send',inputSource:'typed',text:'phone capabilities'});
  await until(()=>bridge.tools.some(t=>t.name==='phone_capabilities'));
@@ -58,6 +65,7 @@ test('automatic voice speaks through Pi with no tools and restores manual access
 test('a wake cannot queue behind an unrelated job or reopen after process death',async()=>{
  const bridge=new Bridge(),runtime=new PocketRuntime(bridge);
  const voice={action:'send',inputSource:'voice',text:'Hello',wakeOrigin:true,voiceSessionId:'11111111-2222-4333-8444-555555555555'};
+ assert.equal(JSON.parse(runtime.dispatch(JSON.stringify({...voice,inputSource:'typed'}))).ok,false);
  runtime.busy=true;
  assert.equal(JSON.parse(runtime.dispatch(JSON.stringify(voice))).ok,false);
  runtime.busy=false;
@@ -835,6 +843,15 @@ test('main inference never starts until its delivery checkpoint is durable',asyn
  await internal.pump();
  assert.equal(continues,1);
  assert.equal(internal.inbox.length,0);
+ const voiceSessionId='33333333-3333-4333-8444-555555555555';
+ internal.inbox.push({type:'user',text:'do not retry later',inputSource:'voice',wakeOrigin:true,voiceSessionId});
+ bridge.fail=true;
+ await internal.pump();
+ assert.ok(bridge.events.some(e=>e.type==='voice_error'&&e.sessionId===voiceSessionId));
+ assert.equal(internal.inbox.length,0);
+ bridge.fail=false;
+ await internal.pump();
+ assert.equal(continues,1);
 });
 
 test('stop all always clears its stopping latch when cancellation or abort setup fails',async()=>{

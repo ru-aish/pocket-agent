@@ -20,6 +20,7 @@ final class WakeTurn {
         WakeDictation newDictation(WakeTurn candidate);
         boolean startLive(WakeRoute route, String nonce);
         void turnStatus(WakeTurn candidate, String message);
+        void systemReady(WakeTurn candidate);
         void settled(WakeTurn candidate, String reason);
     }
     private final Host host;
@@ -74,6 +75,10 @@ final class WakeTurn {
     void timeout(long ms) {
         timer.removeCallbacks(expire);
         if (!closed) timer.postDelayed(expire, ms);
+    }
+
+    void systemReady() {
+        if (route == WakeRoute.SYSTEM && active()) host.systemReady(this);
     }
 
     void status(String message) {

@@ -89,6 +89,12 @@ public final class WakeWordService extends Service implements WakeTurn.Host {
         return startService(intent.putExtra(WakeTurn.EXTRA, nonce)) != null;
     }
 
+    @Override public void systemReady(WakeTurn candidate) {
+        if (turn != candidate || !candidate.active()) return;
+        show("Listening · speak now");
+        if (turn == candidate && sound != null) sound.play();
+    }
+
     @Override public void turnStatus(WakeTurn candidate, String message) {
         if (running == this && turn == candidate) show(message);
     }
@@ -365,7 +371,9 @@ public final class WakeWordService extends Service implements WakeTurn.Host {
             turn = next;
             show("Hey Jarvis detected · preparing voice");
             if (!next.active()) return;
-            boolean cue = sound != null && sound.play();
+            // Android's system recognizer can take time to bind. Give its single
+            // cue on ready, not when the user would still lose the first words.
+            boolean cue = automatic != WakeRoute.SYSTEM && sound != null && sound.play();
             // stop() unblocks read but does not imply release(). Cross the same
             // monitor as capture's finally, without ever blocking the main looper.
             new Thread(() -> {
