@@ -41,16 +41,22 @@ final class Rs1Frontend {
     }
 
     boolean extract(short[] pcm) {
-        transform(pcm, false);
-        for (int i = 0; i < embeddingInput.length; i++) {
-            embeddingInput[i] = (float) Math.log(energy(magnitudeFilters[i]) + 0.001);
+        boolean zero = true;
+        for (short sample : pcm) if (sample != 0) { zero = false; break; }
+        if (zero) {
+            // Exact zero only: keep every frame, history update and vote on its native clock.
+            Arrays.fill(embeddingInput, (float) Math.log(0.001));
+        } else {
+            transform(pcm, false);
+            for (int i = 0; i < embeddingInput.length; i++) {
+                embeddingInput[i] = (float) Math.log(energy(magnitudeFilters[i]) + 0.001);
+            }
+            transform(pcm, true);
         }
-
-        transform(pcm, true);
         float[] frame = history[position];
         double total = 0;
         for (int i = 0; i < frame.length; i++) {
-            double power = energy(powerFilters[i]);
+            double power = zero ? 0 : energy(powerFilters[i]);
             total += power;
             float value = (float) Math.log(power + 1e-9);
             sum[i] += value - frame[i];

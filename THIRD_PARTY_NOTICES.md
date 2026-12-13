@@ -4,6 +4,6 @@ Native Android control contracts, adapters, mutation ledger and selected dispatc
 
 The Pi, Pi9, and `@earendil-works/pi-mcp` source/dependency pins are recorded in `runtime/SOURCE_PINS.json`. Pi MCP is MIT-licensed; its embedded Model Context Protocol TypeScript SDK adaptation carries the additional MIT notice in `app/src/main/assets/runtime-notices.txt`. Javet 6.0.2 is Apache-2.0; its Android AAR embeds Node and V8 with their upstream notices. Gradle wrapper files originate with Gradle (Apache-2.0). AndroidX test libraries are build/test-only (Apache-2.0).
 
-## Jarvis 1 (RS1) evaluation
+## Spring (Phase 115) evaluation
 
 The Java streaming reader and inference code implement the Spring 115 JCH1 numerical format. No research kit, model, voice generator, third-party weights, training inputs or training code are included. The separately provisioned research pack contains a frozen [Google speech embedding](https://www.kaggle.com/models/google/speech-embedding/TensorFlow1/speech-embedding/1) derived from [Drew Bednar’s conversion](https://huggingface.co/androiddrew/google-speech-embedding-pytorch/tree/ad7a3dd93b02f83797a040857425d6343d98680a). The pack preserves the analysis window and mel filters, rounds kernels to binary16 and folds normalization. See the upstream [Apache 2.0 license](docs/rs1/LICENSE) and [notice](docs/rs1/NOTICE) in `docs/rs1`. This is not an official Google detector or endorsement. Those upstream terms do **not** grant permission to distribute the assembled pack. See the [evaluation and release restrictions](docs/hey-jarvis.md).

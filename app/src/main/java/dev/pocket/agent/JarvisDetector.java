@@ -13,7 +13,7 @@ import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
 
 /**
- * Jarvis 1 (RS1) / Spring 115, JCH1 pack v1. Single-use, single-thread streaming detector.
+ * Hey Jarvis (Spring, Phase 115), JCH1 pack v1. Single-use, single-thread streaming detector.
  * No Android, filesystem, network or recorder dependencies; the only output is a local event.
  */
 final class JarvisDetector implements AutoCloseable {
@@ -23,7 +23,8 @@ final class JarvisDetector implements AutoCloseable {
     private final Rs1Gate gate = new Rs1Gate();
     private final Op[] flow, relay, router, verifier, clippedVerifier, encoder, image, context, bridge, head;
     private final float shift;
-    private final float[] embedding = new float[96], stereo = new float[80], channelsFirst = new float[160];
+    private final float[] embedding = new float[96], combined = new float[96];
+    private final float[] stereo = new float[80], channelsFirst = new float[160];
     private final float[][] levels = new float[76][18];
     private final float[] summary = new float[72];
     // Saturation flags only, never a replay buffer.
@@ -36,12 +37,12 @@ final class JarvisDetector implements AutoCloseable {
     static ByteBuffer verified(InputStream input) throws IOException {
         byte[] bytes = new byte[PACK_SIZE];
         new DataInputStream(input).readFully(bytes);
-        if (input.read() != -1) throw new IOException("Oversize RS1 pack");
+        if (input.read() != -1) throw new IOException("Oversize Spring pack");
         try {
             byte[] digest = MessageDigest.getInstance("SHA-256").digest(bytes);
             for (int i = 0; i < digest.length; i++) {
                 int expected = Integer.parseInt(PIN.substring(i * 2, i * 2 + 2), 16);
-                if ((digest[i] & 255) != expected) throw new IOException("Wrong RS1 pack");
+                if ((digest[i] & 255) != expected) throw new IOException("Wrong Spring pack");
             }
         } catch (NoSuchAlgorithmException unavailable) {
             throw new IOException(unavailable);
@@ -53,7 +54,7 @@ final class JarvisDetector implements AutoCloseable {
     JarvisDetector(InputStream input) throws IOException {
         ByteBuffer pack = verified(input);
         if (pack.getInt() != 0x3148434a || pack.getInt() != 1 || pack.getInt() != 2
-                || pack.getFloat() != Rs1Gate.CUTOFF) throw new IOException("Unsupported RS1 policy");
+                || pack.getFloat() != Rs1Gate.CUTOFF) throw new IOException("Unsupported Spring policy");
         shift = pack.getFloat();
         frontend = new Rs1Frontend(pack);
         flow = quantizedPath(pack);
@@ -66,7 +67,7 @@ final class JarvisDetector implements AutoCloseable {
         };
         verifier = verificationPath(pack);
         clippedVerifier = verificationPath(pack);
-        if (pack.getInt() != 0x454d4948) throw new IOException("Missing RS1 head");
+        if (pack.getInt() != 0x454d4948) throw new IOException("Missing Spring head");
         frontend.readEmbeddingFilters(pack);
         encoder = speechEncoder(pack);
         image = new Op[] {
@@ -84,7 +85,7 @@ final class JarvisDetector implements AutoCloseable {
             new Temporal(pack, 80, 96, 1, 1, 1, false, LINEAR)
         };
         head = new Op[] {late, new Temporal(pack, 96, 4, 1, 1, 1, false, LINEAR)};
-        if (pack.hasRemaining()) throw new IOException("Unexpected RS1 graph size");
+        if (pack.hasRemaining()) throw new IOException("Unexpected Spring graph size");
 
         // Align the 80 ms speech embedding to the 40 ms classifier before opening the mic.
         for (int i = 0; i < 77; i++) encode();
@@ -175,7 +176,7 @@ final class JarvisDetector implements AutoCloseable {
         float[] overload = index >= 16 ? run(clippedVerifier, features) : null;
         if (base == null) return false;
         if (mixture == null || detail == null || noisy == null || verify == null || overload == null)
-            throw new IllegalStateException("RS1 stream alignment lost");
+            throw new IllegalStateException("Spring stream alignment lost");
 
         float prior = base[0] + (noisy[0] - 0.7f - base[0]) * (0.035f + 0.93f * logistic(mixture[0]));
         float score = prior + 3.8f * (float) Math.tanh(verify[0] / 3.8f);
@@ -200,11 +201,11 @@ final class JarvisDetector implements AutoCloseable {
         for (int i = 0; i < grid.length; i++) channelsFirst[(i % 32) * 5 + i / 32] = grid[i];
         float[] local = run(context, channelsFirst);
         if (local == null) return null;
-        if (embeddingFrames != 13 + fusionFrames / 2) throw new IllegalStateException("RS1 clock mismatch");
+        if (embeddingFrames != 13 + fusionFrames / 2) throw new IllegalStateException("Spring clock mismatch");
         fusionFrames++;
         float[] semantic = run(bridge, embedding);
-        for (int i = 0; i < local.length; i++) local[i] += semantic[i];
-        return run(head, local);
+        for (int i = 0; i < local.length; i++) combined[i] = local[i] + semantic[i];
+        return run(head, combined);
     }
 
     private void collectLevels(float[] features) {

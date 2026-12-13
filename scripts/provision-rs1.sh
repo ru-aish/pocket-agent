@@ -8,7 +8,7 @@ set -euo pipefail
 serial=$1
 pack=$2
 pin=845f48f7fb2fc642a69c272123485da8cf5034c111bd5d1dbed643ab04cfef58
-[[ $(sha256sum < "$pack" | cut -d' ' -f1) == "$pin" ]] || { echo 'Not the pinned RS1 pack' >&2; exit 1; }
+[[ $(sha256sum < "$pack" | cut -d' ' -f1) == "$pin" ]] || { echo 'Not the pinned Spring pack' >&2; exit 1; }
 app=dev.pocket.agent.uipreview
 device() { adb -s "$serial" "$@"; }
 [[ $(device shell getprop ro.kernel.qemu | tr -d '\r') == 1 ]]
@@ -18,4 +18,4 @@ device shell -T "run-as $app sh -c 'umask 077; cat > no_backup/spring.jck.part'"
 actual=$(device shell run-as "$app" sha256sum no_backup/spring.jck.part | cut -d' ' -f1)
 [[ "$actual" == "$pin" ]] || { echo 'Device copy did not verify' >&2; exit 1; }
 device shell run-as "$app" mv no_backup/spring.jck.part no_backup/spring.jck
-echo 'Private RS1 pack verified. Open Settings → Voice & wake word to opt in.'
+echo 'Private Spring pack verified. Open Settings → Voice & wake word to opt in.'

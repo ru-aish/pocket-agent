@@ -1,4 +1,4 @@
-name: Jarvis 1 · offline emulator
+name: Spring · offline emulator
 on:
   push:
     branches: ['voice/rs1-*']

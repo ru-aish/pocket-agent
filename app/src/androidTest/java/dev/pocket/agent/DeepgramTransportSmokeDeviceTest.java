@@ -36,6 +36,8 @@ public final class DeepgramTransportSmokeDeviceTest {
     }
 
     @Test public void liveFluxTransportProducesConfirmedTranscript() throws Exception {
+        Assume.assumeTrue("Use an isolated emulator with explicit -e liveDeepgram true",
+            CredentialStore.isEmulator() && "true".equals(InstrumentationRegistry.getArguments().getString("liveDeepgram")));
         Context target = InstrumentationRegistry.getInstrumentation().getTargetContext();
         String credential = new VoiceCredentialStore(target).read();
         Assume.assumeTrue("Requires a configured Deepgram voice key", !credential.isEmpty());

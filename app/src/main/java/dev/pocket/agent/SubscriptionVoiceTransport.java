@@ -63,6 +63,9 @@ final class SubscriptionVoiceTransport implements AutoCloseable {
                         finally { close(id); }
                     }
                 });
+        // Service destruction fences callbacks immediately, but peer disposal runs on
+        // another thread. Keep this epoch's reservation until native capture is gone.
+        WakeWordService.pauseFor(next);
         transport = next;
         next.connect(epoch);
     }

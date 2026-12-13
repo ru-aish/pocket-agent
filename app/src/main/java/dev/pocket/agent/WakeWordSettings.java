@@ -9,7 +9,7 @@ import java.io.IOException;
 
 /** Research pack is provisioned privately after install. No download, asset fallback or release flag. */
 final class WakeWordSettings {
-    static final String UNAVAILABLE = "Jarvis 1 (RS1) is unavailable. This build has no local model.";
+    static final String UNAVAILABLE = "Spring (Phase 115) is unavailable. This build has no local model.";
     static final String PRIVACY = "Listen for “Hey Jarvis” in the background. Audio stays in memory "
         + "on this phone. A match only plays a sound and updates the notification. "
         + "Start voice separately to use your selected speech provider.";

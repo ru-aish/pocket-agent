@@ -49,6 +49,9 @@ public class NativeUiDeviceTest {
             assertEquals("false", eval(box + ".checked"));
             eval(box + ".click()");
             clickConsent("Enable");
+            long deadline = android.os.SystemClock.elapsedRealtime() + 45_000;
+            while (!WakeWordService.isListening() && android.os.SystemClock.elapsedRealtime() < deadline)
+                android.os.SystemClock.sleep(100);
             ready(box + ".checked && " + box + ".closest('label').textContent.includes('Listening on this phone')");
             assertTrue(WakeWordService.isListening());
             InstrumentationRegistry.getInstrumentation().runOnMainSync(JarvisWakeLifecycleDeviceTest.fixtureMatch());

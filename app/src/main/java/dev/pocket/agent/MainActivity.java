@@ -1966,14 +1966,14 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
     private void addWakeControls(LinearLayout body) {
         boolean available = WakeWordSettings.provisioned(this);
         body.addView(text(available ? WakeWordSettings.PRIVACY : WakeWordSettings.UNAVAILABLE));
-        if (available) body.addView(button("Enable Hey Jarvis (RS1)", this::enableWakeWord));
+        if (available) body.addView(button("Enable Hey Jarvis (Spring)", this::enableWakeWord));
         body.addView(button("Disable Hey Jarvis", () -> WakeWordService.disableImmediately(this)));
     }
 
     private void enableWakeWord() {
         if (!WakeWordSettings.provisioned(this)) { toast(WakeWordSettings.UNAVAILABLE); return; }
         long request = WakeWordService.request();
-        new AlertDialog.Builder(this).setTitle("Enable Jarvis 1 (RS1)?")
+        new AlertDialog.Builder(this).setTitle("Enable Hey Jarvis (Spring)?")
             .setMessage(WakeWordSettings.PRIVACY + " This experimental detector can misfire. "
                 + "You can stop it from the notification.")
             .setNegativeButton("Cancel", null)

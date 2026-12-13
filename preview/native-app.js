@@ -116,7 +116,7 @@ function openSettings(next='overview'){++navigationGeneration;dispose();dispose=
  if(provider!=='none'){dispose=mountConnection(body,{provider,getConfig:()=>({provider,model:model.value,reasoning:reasoning.value}),onModel:chosen=>{model.value=chosen.id;proof=chosen.supportedReasoningLevels;if(proof?.length&&!proof.includes(reasoning.value))reasoning.value=chosen.defaultReasoningLevel||proof[0];}});body.append(button('Save model & reasoning',async()=>{await api('/native/provider',{provider,model:model.value,reasoning:reasoning.value,preferredReasoning:reasoning.value,...(proof?{supportedReasoningLevels:proof}:{})});prefs.model=model.value;prefs.reasoning=reasoning.value;snapshot.preferences=prefs;modelPicker.update();note('Model settings saved.');},'settings-primary'));}else body.append(el('p','settings-native-note','Choose a provider to sign in or add its key.'));
  }else if(route==='voice'){
  heading(body,'A conversation, out loud.','Choose how Pocket hears you.');select(body,'Speech recognition',[['system','Android / system default'],['groq','Groq Whisper'],['deepgram','Deepgram / hybrid'],['codex','Codex live conversation']],prefs.stt,async value=>{await api('/native/preferences',{stt:value});prefs.stt=value;openSettings('voice');});
- const localWake=toggle(group(body),'Hey Jarvis · Jarvis 1 (RS1)','',false,async enabled=>{
+ const localWake=toggle(group(body),'Hey Jarvis (Spring)','',false,async enabled=>{
    // Wait for confirmed native state, including Android permissions, not the bridge reply.
    localWake.checked=prefs.wake;
    await api('/native/action',{action:enabled?'wake-on':'wake-off'});

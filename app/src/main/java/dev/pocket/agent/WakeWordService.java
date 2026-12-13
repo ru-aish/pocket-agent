@@ -35,7 +35,7 @@ public final class WakeWordService extends Service {
     private static final String CHANNEL = "wakeword";
     private static final String LISTENING = "Listening on this phone";
     private static final String PAUSED = "Paused for voice input";
-    private static final String STARTING = "Checking local Jarvis 1 model";
+    private static final String STARTING = "Checking local Spring model";
     private static final String DETECTED = "Hey Jarvis detected · Open Pocket to start voice";
     private static final Set<Object> otherMics = new HashSet<>();
     private static final Set<Runnable> observers = new HashSet<>();
@@ -153,7 +153,7 @@ public final class WakeWordService extends Service {
             .setAction(ACTION_DISABLE), PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         return new Notification.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .setContentTitle("Pocket Agent · Jarvis 1 (RS1)")
+            .setContentTitle("Pocket Agent · Spring (Phase 115)")
             .setContentText(description).setContentIntent(open)
             .setDeleteIntent(stop).setLocalOnly(true).setOngoing(true).setOnlyAlertOnce(true)
             .setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
@@ -172,7 +172,7 @@ public final class WakeWordService extends Service {
         if (!otherMics.isEmpty()) { show(PAUSED); return; }
         show(STARTING);
         if (running != this) return;
-        worker = new Thread(this::capture, "RS1-local");
+        worker = new Thread(this::capture, "Spring-local");
         worker.start();
     }
 
@@ -221,7 +221,7 @@ public final class WakeWordService extends Service {
                 if (detected) main.post(() -> acknowledge(session));
             }
         } catch (IOException invalid) {
-            main.post(() -> { if (worker == session) fail("Jarvis 1 model is missing or invalid."); });
+            main.post(() -> { if (worker == session) fail("Spring model is missing or invalid."); });
         } catch (RuntimeException unavailable) {
             main.post(() -> { if (worker == session) fail("Local listener stopped. Check microphone access."); });
         } finally {

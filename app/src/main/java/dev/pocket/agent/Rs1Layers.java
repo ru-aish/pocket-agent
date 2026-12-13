@@ -4,7 +4,7 @@ import java.nio.ByteBuffer;
 import java.util.Arrays;
 
 /**
- * Streaming primitives for the pinned RS1 graph. The pack has already passed its exact hash
+ * Streaming primitives for the pinned Spring graph. The pack has already passed its exact hash
  * check before any shape or coefficient is read. All activation and history buffers belong to
  * one listener. Results are borrowed until the next call; null means no output tick yet.
  */
@@ -53,6 +53,7 @@ final class Rs1Layers {
         private final int stride;
         private int index;
         private long entries;
+        private int identical;
 
         Timeline(int count, int length, int stride) {
             slots = new float[count][length];
@@ -60,11 +61,18 @@ final class Rs1Layers {
         }
 
         boolean ready(float[] vector) {
+            // During zero-padding (and digitally muted input), long spans can be identical.
+            // Reuse the previous result only when both entire receptive fields are equal.
+            int previous = index == 0 ? slots.length - 1 : index - 1;
+            identical = entries > 0 && Arrays.equals(vector, slots[previous])
+                ? Math.min(identical + 1, slots.length + stride) : 1;
             System.arraycopy(vector, 0, slots[index], 0, vector.length);
             index = (index + 1) % slots.length;
             long age = ++entries - slots.length;
             return age >= 0 && age % stride == 0;
         }
+
+        boolean unchanged() { return identical >= slots.length + stride; }
 
         float[] fromOldest(int offset) {
             return slots[(index + offset) % slots.length];
@@ -112,6 +120,7 @@ final class Rs1Layers {
 
         @Override public float[] apply(float[] vector) {
             if (!frames.ready(vector)) return null;
+            if (frames.unchanged()) return output;
             int weight = 0;
             for (int i = 0; i < output.length; i++) {
                 float dot = gain == null ? offset[i] : 0f;
@@ -175,6 +184,7 @@ final class Rs1Layers {
 
         @Override public float[] apply(float[] input) {
             if (!frames.ready(input)) return null;
+            if (frames.unchanged()) return output;
             Arrays.fill(output, 0);
             for (int t = 0; t < height; t++) {
                 float[] frame = frames.fromOldest(t);

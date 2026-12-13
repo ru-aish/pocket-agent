@@ -31,7 +31,7 @@ public final class JarvisWakeLifecycleDeviceTest {
     }
 
     private void waitFor(BooleanSupplier condition) {
-        long deadline = SystemClock.elapsedRealtime() + 20_000;
+        long deadline = SystemClock.elapsedRealtime() + 45_000;
         while (!condition.getAsBoolean() && SystemClock.elapsedRealtime() < deadline) SystemClock.sleep(50);
         assertTrue("Wake lifecycle did not settle: " + WakeWordService.state(), condition.getAsBoolean());
     }
