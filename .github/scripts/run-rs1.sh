@@ -26,5 +26,5 @@ classes+=,dev.pocket.agent.JarvisDetectorDeviceTest,dev.pocket.agent.JarvisWakeL
 classes+=,dev.pocket.agent.WakeWordSettingsDeviceTest
 device shell am instrument -w -r -e class "$classes" \
   "$app.test/androidx.test.runner.AndroidJUnitRunner" | tee rs1-evidence/result.txt
-grep -Eq 'OK \([0-9]+ tests?\)' rs1-evidence/result.txt
+grep -Eq 'OK \([1-9][0-9]* tests?\)' rs1-evidence/result.txt
 if grep -Eq 'FAILURES|INSTRUMENTATION_FAILED|Process crashed' rs1-evidence/result.txt; then exit 1; fi

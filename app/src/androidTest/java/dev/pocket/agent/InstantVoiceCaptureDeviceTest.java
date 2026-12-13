@@ -121,7 +121,7 @@ public final class InstantVoiceCaptureDeviceTest {
         }
     }
 
-    @Test public void providersHaveNoWakeAudioInjectionPath() {
+    @Test public void legacyWakeAudioPrimingMethodsAreRemoved() {
         for (Class<?> type : new Class<?>[]{DeepgramVoice.class, AndroidShortSpeechRecognizer.class}) {
             for (java.lang.reflect.Method method : type.getDeclaredMethods()) {
                 assertFalse(method.getName().equals("primeWakePcm") || method.getName().equals("primePcm"));

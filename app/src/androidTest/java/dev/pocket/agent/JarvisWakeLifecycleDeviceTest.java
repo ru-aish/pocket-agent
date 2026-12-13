@@ -55,6 +55,7 @@ public final class JarvisWakeLifecycleDeviceTest {
         assumeFalse(WakeWordSettings.provisioned(context));
         Activity activity = activity();
         android.content.SharedPreferences legacy = context.getSharedPreferences("wakeword", Context.MODE_PRIVATE);
+        boolean hadEnabled = legacy.contains("enabled");
         boolean old = legacy.getBoolean("enabled", false);
         try {
             assertTrue(legacy.edit().putBoolean("enabled", true).commit());
@@ -70,7 +71,8 @@ public final class JarvisWakeLifecycleDeviceTest {
             assertLocal();
         } finally {
             inst.runOnMainSync(() -> WakeWordService.disableImmediately(context));
-            legacy.edit().putBoolean("enabled", old).commit();
+            if (hadEnabled) legacy.edit().putBoolean("enabled", old).commit();
+            else legacy.edit().remove("enabled").commit();
             activity.finish();
         }
     }
@@ -121,6 +123,15 @@ public final class JarvisWakeLifecycleDeviceTest {
             assertLocal();
             inst.runOnMainSync(match);
             assertFalse("Discard late callbacks from a retired session", WakeWordService.state().contains("detected"));
+            // No delay: a new listener must not acquire input before the retired one releases it.
+            inst.runOnMainSync(() -> {
+                WakeWordService.pauseFor(first);
+                WakeWordService.resumeAfter(first);
+            });
+            waitFor(() -> WakeWordService.isListening() && WakeWordService.state().startsWith("Listening"));
+            SystemClock.sleep(500);
+            assertTrue("Resumed microphone closed immediately", WakeWordService.isListening());
+            assertLocal();
             StatusBarNotification wake = null;
             for (StatusBarNotification n : context.getSystemService(NotificationManager.class).getActiveNotifications()) {
                 if ("wakeword".equals(n.getNotification().getChannelId())) wake = n;

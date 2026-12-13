@@ -87,6 +87,8 @@ final class Rs1Frontend {
         Arrays.fill(real, 0);
         Arrays.fill(imaginary, 0);
         if (power) {
+            // Match the pinned frontend: 399 pre-emphasized samples, then zero padding.
+            // This branch uses power only; a circular shift would only rotate the phase.
             for (int i = 1; i < FRAME; i++) real[reversed[i - 1]] = (pcm[i] - 0.97 * pcm[i - 1]) * hann[i];
         } else {
             for (int i = 0; i < FRAME; i++) real[reversed[i]] = pcm[i] * window[i];

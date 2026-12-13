@@ -11,7 +11,7 @@ import java.io.IOException;
 final class WakeWordSettings {
     static final String UNAVAILABLE = "Spring (Phase 115) is unavailable. This build has no local model.";
     static final String PRIVACY = "Listen for “Hey Jarvis” in the background. Audio stays in memory "
-        + "on this phone. A match only plays a sound and updates the notification. "
+        + "on this phone. Anyone nearby can trigger the phrase. A match only plays a sound and updates the notification. "
         + "Start voice separately to use your selected speech provider.";
     private static final String AUDIO_SOURCE_KEY = "audio_source";
 
@@ -19,12 +19,24 @@ final class WakeWordSettings {
         return new File(context.getNoBackupFilesDir(), "spring.jck");
     }
 
-    static boolean provisioned(Context context) {
+    static boolean candidatePresent(Context context) {
         return BuildConfig.DEBUG && pack(context).isFile() && pack(context).length() == JarvisDetector.PACK_SIZE;
     }
 
+    // Background UI preflight. Check the same pin again at load time, never trust the UI
+    // result or a file size as authorization to open AudioRecord.
+    static boolean provisioned(Context context) {
+        if (!candidatePresent(context)) return false;
+        try (FileInputStream stream = new FileInputStream(pack(context))) {
+            JarvisDetector.verified(stream);
+            return true;
+        } catch (IOException invalid) {
+            return false;
+        }
+    }
+
     static JarvisDetector load(Context context) throws IOException {
-        if (!provisioned(context)) throw new IOException(UNAVAILABLE);
+        if (!candidatePresent(context)) throw new IOException(UNAVAILABLE);
         try (FileInputStream stream = new FileInputStream(pack(context))) {
             return new JarvisDetector(stream);
         }

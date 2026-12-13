@@ -93,9 +93,10 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
     private String pendingVoiceInvitation;
     private String systemDictation;
     private long pendingWake;
+    private volatile boolean wakeAvailable;
     private final Runnable wakeChanged = () -> {
         if (pocketUi != null) pocketUi.event("wake", json("enabled", WakeWordService.enabled(),
-            "status", WakeWordService.state(), "available", WakeWordSettings.provisioned(this)));
+            "status", WakeWordService.state(), "available", wakeAvailable));
     };
     @Override public void onCreate(Bundle saved) {
         super.onCreate(saved); store = new StateStore(this);
@@ -227,7 +228,18 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
     @Override protected void onStart() {
         super.onStart();
         WakeWordService.observe(wakeChanged);
+        wakeAvailable = false;
         wakeChanged.run();
+        if (WakeWordSettings.candidatePresent(this)) {
+            uiReads.execute(() -> {
+                boolean valid = WakeWordSettings.provisioned(this);
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    wakeAvailable = valid;
+                    wakeChanged.run();
+                });
+            });
+        }
         AgentService.observe(this); SubscriptionVoiceService.observe(this); state = store.load(); render();
         JSONArray events = store.recentEvents();
         for (int i = 0; i < events.length(); i++) {
@@ -868,7 +880,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
     private JSONObject webSnapshot() throws Exception { return webSnapshot(state); }
     private JSONObject webSnapshot(JSONObject currentState) throws Exception {
         JSONObject config = new CredentialStore(this).get(); String mode=config.optString("authMode");
-        JSONObject prefs=json("name",getSharedPreferences("pocket-ui",0).getString("name",""),"provider",java.util.List.of("nebius","opencode","codex-account").contains(mode)?mode:"none","model",config.optString("model"),"reasoning",config.optString("reasoningEffort","low"),"preferredReasoning",config.optString("preferredReasoningEffort",config.optString("reasoningEffort","low")),"instructions",currentState.optString("personalInstructions"),"stt",getSharedPreferences("pocket-ui",0).getString("voiceEngine","system"),"wake",WakeWordService.enabled(),"wakeAvailable",WakeWordSettings.provisioned(this),"wakeState",WakeWordService.state(),"autonomy",AutonomyStore.enabled(this));
+        JSONObject prefs=json("name",getSharedPreferences("pocket-ui",0).getString("name",""),"provider",java.util.List.of("nebius","opencode","codex-account").contains(mode)?mode:"none","model",config.optString("model"),"reasoning",config.optString("reasoningEffort","low"),"preferredReasoning",config.optString("preferredReasoningEffort",config.optString("reasoningEffort","low")),"instructions",currentState.optString("personalInstructions"),"stt",getSharedPreferences("pocket-ui",0).getString("voiceEngine","system"),"wake",WakeWordService.enabled(),"wakeAvailable",wakeAvailable,"wakeState",WakeWordService.state(),"autonomy",AutonomyStore.enabled(this));
         JSONArray servers=new JSONArray(),stored=credentialsForUi();
         for(int i=0;i<stored.length();i++){JSONObject server=stored.getJSONObject(i);servers.put(json("id",server.optString("id"),"name",server.optString("name"),"url",server.optString("url"),"authMode",server.optString("authMode"),"enabled",server.optBoolean("enabled")));}
         JSONObject result=json("state",currentState,"preferences",prefs,"connection",webStatus(),"servers",servers,"voiceActive",SubscriptionVoiceService.isActive());
@@ -1949,7 +1961,13 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
                 startActivityForResult(new Intent(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
                     .putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE_MODEL, android.speech.RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                     .putExtra(android.speech.RecognizerIntent.EXTRA_PROMPT, "Speak to Pocket"), DICTATE_MESSAGE);
-            } catch (RuntimeException unavailable) { endSystemDictation(); toast("No system speech recognizer is installed. Choose another speech engine in settings."); }
+            } catch (android.content.ActivityNotFoundException unavailable) {
+                endSystemDictation();
+                toast("No system speech recognizer is installed. Choose another speech engine in settings.");
+            } catch (RuntimeException denied) {
+                endSystemDictation();
+                toast("Could not start system dictation.");
+            }
             return;
         }
         try {
@@ -1964,14 +1982,14 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
     }
 
     private void addWakeControls(LinearLayout body) {
-        boolean available = WakeWordSettings.provisioned(this);
+        boolean available = wakeAvailable;
         body.addView(text(available ? WakeWordSettings.PRIVACY : WakeWordSettings.UNAVAILABLE));
         if (available) body.addView(button("Enable Hey Jarvis (Spring)", this::enableWakeWord));
         body.addView(button("Disable Hey Jarvis", () -> WakeWordService.disableImmediately(this)));
     }
 
     private void enableWakeWord() {
-        if (!WakeWordSettings.provisioned(this)) { toast(WakeWordSettings.UNAVAILABLE); return; }
+        if (!wakeAvailable) { toast(WakeWordSettings.UNAVAILABLE); return; }
         long request = WakeWordService.request();
         new AlertDialog.Builder(this).setTitle("Enable Hey Jarvis (Spring)?")
             .setMessage(WakeWordSettings.PRIVACY + " This experimental detector can misfire. "

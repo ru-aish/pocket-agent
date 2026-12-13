@@ -149,7 +149,8 @@ header and composer stay available through long messages.
   of AI-provider setup. Missing keys open Voice settings. Groq protocol follows
   the phone-control Groq implementation (SinCosMay/phone-control), using whisper-large-v3-turbo.
   Native Voice starts the existing VoiceListeningService. [Hey Jarvis (Spring)](docs/hey-jarvis.md)
-  is a separate opt-in Android evaluation feature; matches only acknowledge locally.
+  is an opt-in feature for privately provisioned debug builds; matches only acknowledge locally.
+  Clean installs and release builds show it as unavailable.
 - Activity: full-screen native view, grouped schedules, approvals, and compact
   run results. Raw output is behind View details. nextAt is formatted in local
   time; absent next runs read No upcoming run. Browser Activity has Schedules,

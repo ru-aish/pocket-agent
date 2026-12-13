@@ -33,8 +33,10 @@ public class NativeUiDeviceTest {
         if (!WakeWordSettings.provisioned(app)) {
             assertEquals("true", eval(box + ".disabled"));
             ready("document.querySelector('#settings-screen').textContent.includes('no local model')");
+            // Leave the disabled state legible in the clean emulator recording.
+            android.os.SystemClock.sleep(2000);
             eval(box + ".click()");
-            android.os.SystemClock.sleep(1200);
+            android.os.SystemClock.sleep(2500);
             assertFalse(WakeWordService.enabled());
             assertFalse(WakeWordService.isListening());
             assertEquals("false", eval(box + ".checked"));
@@ -42,6 +44,10 @@ public class NativeUiDeviceTest {
         }
 
         try {
+            android.app.UiAutomation automation = InstrumentationRegistry.getInstrumentation().getUiAutomation();
+            automation.grantRuntimePermission(app.getPackageName(), android.Manifest.permission.RECORD_AUDIO);
+            if (android.os.Build.VERSION.SDK_INT >= 33)
+                automation.grantRuntimePermission(app.getPackageName(), android.Manifest.permission.POST_NOTIFICATIONS);
             ready("!" + box + ".disabled");
             eval(box + ".click()");
             clickConsent("Cancel");

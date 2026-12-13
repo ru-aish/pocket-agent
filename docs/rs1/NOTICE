@@ -8,10 +8,12 @@ Paper: James Lin, Kevin Kilgour, Dominik Roblek, Matthew Sharifi,
 "Training Keyword Spotters with Limited and Synthesized Speech Data",
 arXiv:2002.01322. https://arxiv.org/abs/2002.01322
 
-This repository contains a PyTorch conversion made by Drew Bednar for naptrap.
+The separately provisioned evaluation pack derives from a PyTorch conversion
+made by Drew Bednar for naptrap. This repository includes the upstream notice
+and license, not the conversion or the pack.
 It is not affiliated with or endorsed by Google.
 
-Modifications to the original work:
+Modifications to the original work by the upstream conversion:
 - the TensorFlow graph was re-implemented with PyTorch operations;
 - HWIO convolution kernels were transposed to OIHW;
 - the original inference-time spatial-mean subtraction was applied to the

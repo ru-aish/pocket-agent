@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Only for a private, isolated emulator. Does not install an app or enable its microphone.
 set -euo pipefail
-[[ $# == 2 && $1 =~ ^emulator-[0-9]+$ && -f $2 && -z ${CI:-} ]] || {
-  echo 'Usage (local only): scripts/provision-rs1.sh emulator-SERIAL /private/path/spring.jck' >&2
+[[ $# == 2 && $1 =~ ^emulator-[0-9]+$ && -f $2 && ${POCKET_LOCAL_WAKE:-} == 1 &&
+   -z ${CI:-}${GITHUB_ACTIONS:-}${RUNNER_ENVIRONMENT:-}${GITLAB_CI:-}${JENKINS_URL:-}${BUILDKITE:-} ]] || {
+  echo 'Usage (local only): POCKET_LOCAL_WAKE=1 scripts/provision-rs1.sh emulator-SERIAL /private/path/spring.jck' >&2
   exit 2
 }
 serial=$1

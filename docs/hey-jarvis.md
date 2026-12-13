@@ -22,7 +22,7 @@ app=dev.pocket.agent.uipreview
 (cd /path/to/rs1-isolated-debug && sha256sum -c SHA256SUMS.txt)
 adb -s "$serial" install /path/to/rs1-isolated-debug/app-x86_64-debug.apk
 adb -s "$serial" install /path/to/rs1-isolated-debug/app-debug-androidTest.apk
-scripts/provision-rs1.sh "$serial" /private/path/spring.jck
+POCKET_LOCAL_WAKE=1 scripts/provision-rs1.sh "$serial" /private/path/spring.jck
 ```
 
 The script streams directly into the debug app's private `no_backup` directory. It does not enable the microphone. Pack: JCH1 v1, mode 2, **1,847,204 bytes**. SHA-256 (including the internal checksum): `845f48f7fb2fc642a69c272123485da8cf5034c111bd5d1dbed643ab04cfef58`. A wrong hash fails before parsing or mic acquisition. This pin identifies a private input; this repository alone cannot reproduce the weights. Do not commit, publish, cache in CI or embed a locally provisioned model in a distributed build.
@@ -33,7 +33,7 @@ For optional automation **on that disposable emulator only**, with host micropho
 adb -s "$serial" shell pm grant "$app" android.permission.RECORD_AUDIO
 adb -s "$serial" shell pm grant "$app" android.permission.POST_NOTIFICATIONS
 classes=dev.pocket.agent.NativeUiDeviceTest#localWakeRequiresProvisioningAndExplicitConsent
-classes+=,dev.pocket.agent.JarvisDetectorDeviceTest,dev.pocket.agent.JarvisWakeLifecycleDeviceTest
+classes="$classes,dev.pocket.agent.JarvisDetectorDeviceTest,dev.pocket.agent.JarvisWakeLifecycleDeviceTest"
 adb -s "$serial" shell am instrument -w -r -e class "$classes" "$app.test/androidx.test.runner.AndroidJUnitRunner"
 # Remove the private pack and test apps when finished, or destroy the disposable emulator.
 adb -s "$serial" uninstall "$app.test"

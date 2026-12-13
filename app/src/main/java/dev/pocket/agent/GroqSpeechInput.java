@@ -61,7 +61,6 @@ final class GroqSpeechInput implements AutoCloseable {
                 if (heard && audio.size() >= 32000 && quiet >= 12) break;
             }
             recorder.stop(); recorder.release(); recorder = null; Arrays.fill(frame, (byte) 0);
-            main.post(() -> WakeWordService.resumeAfter(this));
             if (closed.get()) return;
             if (!heard) throw new IllegalStateException("No clear speech detected. Try again or choose system speech.");
             pcm = audio.toByteArray(); status("Transcribing with Groq Whisper…");

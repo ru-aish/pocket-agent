@@ -39,6 +39,9 @@ public final class WakeWordService extends Service {
     private static final String DETECTED = "Hey Jarvis detected · Open Pocket to start voice";
     private static final Set<Object> otherMics = new HashSet<>();
     private static final Set<Runnable> observers = new HashSet<>();
+    // Never wait on this monitor from the main looper. A rapid resume, or even a new
+    // Service instance, must wait for the old worker's finally to release AudioRecord.
+    private static final Object captureSlot = new Object();
     private static volatile WakeWordService running;
     private static volatile String status = "Off";
     private static long generation;
@@ -131,7 +134,7 @@ public final class WakeWordService extends Service {
         } else {
             generation++;
             if (!permitted()) fail("Allow microphone access and notifications to use Hey Jarvis.");
-            else if (!WakeWordSettings.provisioned(this)) fail(WakeWordSettings.UNAVAILABLE);
+            else if (!WakeWordSettings.candidatePresent(this)) fail(WakeWordSettings.UNAVAILABLE);
             else if (running != this) {
                 try {
                     startForeground(NOTIFICATION, notification(STARTING), ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
@@ -172,7 +175,11 @@ public final class WakeWordService extends Service {
         if (!otherMics.isEmpty()) { show(PAUSED); return; }
         show(STARTING);
         if (running != this) return;
-        worker = new Thread(this::capture, "Spring-local");
+        worker = new Thread(() -> {
+            synchronized (captureSlot) {
+                if (worker == Thread.currentThread()) capture();
+            }
+        }, "Spring-local");
         worker.start();
     }
 
