@@ -33,13 +33,14 @@ public final class WakeHandoffDeviceTest {
     }
 
     static final class Offline implements WakeTurn.Host, SubscriptionVoiceOutputSpeech.Engine {
-        final AtomicInteger captures = new AtomicInteger(), submissions = new AtomicInteger();
+        final AtomicInteger captures = new AtomicInteger(), submissions = new AtomicInteger(), replies = new AtomicInteger();
         volatile WakeDictation recognition;
         volatile WakeTurn current;
         volatile String spoken, utterance;
         volatile UtteranceProgressListener callback;
         volatile boolean closed;
         volatile String failure;
+        private String liveTicket;
         private final Context context;
         Offline(Context context) { this.context = context; }
 
@@ -69,7 +70,11 @@ public final class WakeHandoffDeviceTest {
             };
         }
         @Override public boolean startLive(WakeRoute route, String nonce) {
-            throw new AssertionError("Unexpected provider connection");
+            assertFalse(route.dictation());
+            assertSame(current.route, route);
+            assertNull("Duplicate live start", liveTicket);
+            liveTicket = nonce;
+            return true;
         }
         @Override public void turnStatus(WakeTurn candidate, String message) { }
         @Override public void settled(WakeTurn candidate, String reason) {
@@ -83,10 +88,43 @@ public final class WakeHandoffDeviceTest {
             callback = listener; return TextToSpeech.SUCCESS;
         }
         @Override public int speak(String value, String id) {
+            replies.incrementAndGet();
             utterance = id; spoken = value; return TextToSpeech.SUCCESS;
         }
         @Override public void stop() { }
         @Override public void shutdown() { closed = true; }
+
+        void assertLiveOwnership() {
+            AtomicInteger stops = new AtomicInteger();
+            // Bare in-process objects: no service lifecycle, network or device microphone.
+            VoiceListeningService assistant = new VoiceListeningService();
+            SubscriptionVoiceService codex = new SubscriptionVoiceService();
+            for (WakeRoute route : new WakeRoute[]{WakeRoute.DEEPGRAM, WakeRoute.HYBRID,
+                    WakeRoute.ANDROID_DEEPGRAM, WakeRoute.CODEX}) {
+                liveTicket = null;
+                matched(route);
+                WakeTurn turn = current;
+                android.app.Service owner = route == WakeRoute.CODEX ? codex : assistant;
+                android.app.Service other = route == WakeRoute.CODEX ? assistant : codex;
+                Intent token = new Intent().putExtra(WakeTurn.EXTRA, turn.identifier());
+                assertFalse(turn.claim(owner, token, stops::incrementAndGet));
+                turn.released();
+                turn.released();
+                assertEquals(turn.identifier(), liveTicket);
+                assertFalse(turn.claim(owner, new Intent().putExtra(WakeTurn.EXTRA, "old"), stops::incrementAndGet));
+                assertFalse(turn.claim(other, token, stops::incrementAndGet));
+                assertTrue(turn.claim(owner, token, stops::incrementAndGet));
+                assertFalse(turn.claim(owner, token, stops::incrementAndGet));
+                turn.destroyed(other);
+                assertTrue(turn.active());
+                if (route == WakeRoute.CODEX) turn.destroyed(owner);
+                else turn.end(null);
+                assertNull(current);
+                turn.end(null);
+                assertFalse(turn.claim(owner, token, stops::incrementAndGet));
+            }
+            assertEquals(3, stops.get());
+        }
 
         void assertReply(Instrumentation inst) {
             waitUntil(() -> recognition != null);
@@ -110,6 +148,7 @@ public final class WakeHandoffDeviceTest {
             waitUntil(() -> closed);
             inst.runOnMainSync(() -> recognition.transcript("late final must not be sent"));
             assertEquals(1, submissions.get());
+            assertEquals(1, replies.get());
         }
     }
 
@@ -135,6 +174,13 @@ public final class WakeHandoffDeviceTest {
             });
             test.assertReply(inst);
             waitUntil(() -> test.current == null);
+            Offline second = new Offline(app);
+            inst.runOnMainSync(() -> {
+                second.matched(WakeRoute.GROQ);
+                second.current.released();
+            });
+            second.assertReply(inst);
+            waitUntil(() -> second.current == null);
             // Ending a turn during capture fences a late result; silence cannot submit either.
             inst.runOnMainSync(() -> {
                 test.matched(WakeRoute.GROQ);
@@ -146,7 +192,16 @@ public final class WakeHandoffDeviceTest {
                 test.recognition.transcript("  ");
                 assertNull(test.current);
                 assertNotNull(test.failure);
+                test.matched(WakeRoute.SYSTEM);
+                test.current.released();
+                test.current.timeout(1);
+            });
+            waitUntil(() -> test.current == null);
+            inst.runOnMainSync(() -> {
+                assertEquals("Voice timed out", test.failure);
+                test.recognition.transcript("late after timeout");
                 assertEquals(1, test.submissions.get());
+                test.assertLiveOwnership();
             });
         } finally {
             inst.runOnMainSync(() -> { if (test.current != null) test.current.end(null); });

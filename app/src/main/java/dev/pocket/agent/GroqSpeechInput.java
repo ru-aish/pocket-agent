@@ -50,6 +50,7 @@ final class GroqSpeechInput implements AutoCloseable {
         try {
             if (closed.get()) return;
             String key = new VoiceCredentialStore(context, "groq").read();
+            if (closed.get()) return;
             if (key.isEmpty()) throw new IllegalStateException("Add your Groq speech key in Voice settings.");
             int size = Math.max(6400, AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT));
             if(context.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)!=android.content.pm.PackageManager.PERMISSION_GRANTED)
@@ -57,7 +58,11 @@ final class GroqSpeechInput implements AutoCloseable {
             recorder = new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, 16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, size);
             if (recorder.getState() != AudioRecord.STATE_INITIALIZED) throw new IllegalStateException("Microphone could not start.");
             ByteArrayOutputStream audio = new ByteArrayOutputStream(); byte[] frame = new byte[3200]; int voiced = 0, quiet = 0; boolean heard = false;
-            recorder.startRecording(); status("Listening… Speak, then tap Finish or pause.");
+            synchronized (closed) {
+                if (closed.get()) return;
+                recorder.startRecording();
+            }
+            status(automatic ? "Listening…" : "Listening… Speak, then tap Finish or pause.");
             long started = android.os.SystemClock.elapsedRealtime();
             long deadline = started + (automatic ? 20_000 : 30_000);
             boolean endpoint = false;
@@ -96,5 +101,15 @@ final class GroqSpeechInput implements AutoCloseable {
             main.post(() -> WakeWordService.resumeAfter(this));
         }
     }
-    @Override public void close() { if (closed.compareAndSet(false, true)) { stopped.set(true); Call active = call; if (active != null) active.cancel(); executor.shutdown(); client.dispatcher().executorService().shutdown(); client.connectionPool().evictAll(); } }
+    @Override public void close() {
+        synchronized (closed) {
+            if (!closed.compareAndSet(false, true)) return;
+        }
+        stopped.set(true);
+        Call active = call;
+        if (active != null) active.cancel();
+        executor.shutdown();
+        client.dispatcher().executorService().shutdown();
+        client.connectionPool().evictAll();
+    }
 }

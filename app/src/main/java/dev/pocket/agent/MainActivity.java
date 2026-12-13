@@ -95,7 +95,9 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
     private long pendingWake;
     private WakeRoute pendingRoute;
     private volatile boolean wakeAvailable;
+    private final java.util.Set<Runnable> wakeRows = new java.util.HashSet<>();
     private final Runnable wakeChanged = () -> {
+        for (Runnable row : wakeRows) row.run();
         if (pocketUi != null) pocketUi.event("wake", json("enabled", WakeWordService.enabled(),
             "status", WakeWordService.state(), "available", wakeAvailable));
     };
@@ -1989,10 +1991,23 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
     }
 
     private void addWakeControls(LinearLayout body) {
-        boolean available = wakeAvailable;
-        body.addView(text(available ? WakeWordSettings.PRIVACY : WakeWordSettings.UNAVAILABLE));
-        if (available) body.addView(button("Enable Hey Jarvis (Spring)", this::enableWakeWord));
-        body.addView(button("Disable Hey Jarvis", () -> WakeWordService.disableImmediately(this)));
+        TextView explanation = text("");
+        Button enable = button("Enable Hey Jarvis (Spring)", this::enableWakeWord);
+        Button disable = button("Disable Hey Jarvis", () -> WakeWordService.disableImmediately(this));
+        Runnable refresh = () -> {
+            explanation.setText(wakeAvailable ? WakeWordService.state() + " · " + WakeWordSettings.PRIVACY
+                : WakeWordSettings.UNAVAILABLE);
+            enable.setEnabled(wakeAvailable && !WakeWordService.enabled());
+            disable.setEnabled(WakeWordService.enabled());
+        };
+        explanation.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override public void onViewAttachedToWindow(View view) { wakeRows.add(refresh); refresh.run(); }
+            @Override public void onViewDetachedFromWindow(View view) { wakeRows.remove(refresh); }
+        });
+        refresh.run();
+        body.addView(explanation);
+        body.addView(enable);
+        body.addView(disable);
     }
 
     private void enableWakeWord() {

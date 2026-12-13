@@ -109,8 +109,29 @@ public class NativeUiDeviceTest {
             ready(box + ".closest('label').textContent.includes('Auto voice armed')");
             inst.runOnMainSync(match);
             assertEquals(1, test.captures.get());
-            eval(box + ".click()");
-            ready("!" + box + ".checked");
+
+            // Second real detector + simulated speech turn with the Activity no
+            // longer foreground. This is not a locked-screen or actual provider test.
+            WakeHandoffDeviceTest.Offline second = new WakeHandoffDeviceTest.Offline(app);
+            java.util.function.BiFunction<android.content.Context, WakeTurn, WakeDictation> next = second::create;
+            factory.set(instance.get(null), next);
+            inst.runOnMainSync(() -> assertTrue(app.moveTaskToBack(true)));
+            WakeHandoffDeviceTest.waitUntil(() -> !app.hasWindowFocus() && WakeWordService.isListening());
+            Runnable backgroundMatch = JarvisWakeLifecycleDeviceTest.fixtureMatch();
+            inst.runOnMainSync(backgroundMatch);
+            second.assertReply(inst);
+            WakeHandoffDeviceTest.waitUntil(WakeWordService::isListening);
+            assertFalse(app.hasWindowFocus());
+
+            WakeHandoffDeviceTest.Offline silence = new WakeHandoffDeviceTest.Offline(app);
+            java.util.function.BiFunction<android.content.Context, WakeTurn, WakeDictation> empty = silence::create;
+            factory.set(instance.get(null), empty);
+            inst.runOnMainSync(JarvisWakeLifecycleDeviceTest.fixtureMatch());
+            WakeHandoffDeviceTest.waitUntil(() -> silence.recognition != null);
+            inst.runOnMainSync(() -> silence.recognition.transcript(""));
+            WakeHandoffDeviceTest.waitUntil(WakeWordService::isListening);
+            assertEquals(0, silence.submissions.get());
+            assertEquals(0, silence.replies.get());
         } finally {
             inst.runOnMainSync(() -> WakeWordService.disableImmediately(app));
             app.stopService(new android.content.Intent(app, AgentService.class));

@@ -63,7 +63,8 @@ final class WakeTurn {
     boolean claim(Service service, Intent intent, Runnable stop) {
         if (!released || !active() || cancel != null || route.dictation()
                 || !nonce.equals(intent.getStringExtra(EXTRA))
-                || (route == WakeRoute.CODEX) != (service instanceof SubscriptionVoiceService)) return false;
+                || !(route == WakeRoute.CODEX ? service instanceof SubscriptionVoiceService
+                    : service instanceof VoiceListeningService)) return false;
         owner = service;
         cancel = stop;
         timeout(route == WakeRoute.CODEX ? 120_000 : 20_000);
