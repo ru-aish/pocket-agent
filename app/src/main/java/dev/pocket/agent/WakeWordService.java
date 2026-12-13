@@ -6,12 +6,15 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.media.AudioFormat;
 import android.media.AudioRecord;
+import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
@@ -41,9 +44,15 @@ public final class WakeWordService extends Service {
     private static long generation;
 
     // Only the app's foreground opt-in path may issue a fresh, one-use enable request.
-    static void start(Context context) {
-        context.startForegroundService(new Intent(context, WakeWordService.class)
+    static long request() { return ++generation; }
+
+    static boolean start(Context context, long token) {
+        if (token == 0 || token != generation) return false;
+        // Called only from the visible opt-in Activity. Promote synchronously in onStartCommand.
+        // A withdrawn request must be free to exit without Android's foreground-start timeout.
+        context.startService(new Intent(context, WakeWordService.class)
             .setAction(ACTION_ENABLE).putExtra("request", ++generation));
+        return true;
     }
 
     static void disableImmediately(Context context) {
@@ -87,10 +96,22 @@ public final class WakeWordService extends Service {
     private volatile Thread worker;
     private WakeAcknowledgementSound sound;
 
+    // Android can hide an ongoing foreground notification while audio is already flowing.
+    // Do not wait for a match (or poll Android on every 40 ms tick) to notice that.
+    private final BroadcastReceiver visibility = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            if (running == WakeWordService.this && !permitted()) fail("Wake notification disabled.");
+        }
+    };
+
     @Override public void onCreate() {
         super.onCreate();
         getSystemService(NotificationManager.class).createNotificationChannel(
             new NotificationChannel(CHANNEL, "Hey Jarvis on this phone", NotificationManager.IMPORTANCE_LOW));
+        IntentFilter filter = new IntentFilter(NotificationManager.ACTION_APP_BLOCK_STATE_CHANGED);
+        filter.addAction(NotificationManager.ACTION_NOTIFICATION_CHANNEL_BLOCK_STATE_CHANGED);
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(visibility, filter, Context.RECEIVER_NOT_EXPORTED);
+        else registerReceiver(visibility, filter);
     }
 
     private boolean permitted() {
@@ -134,7 +155,7 @@ public final class WakeWordService extends Service {
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentTitle("Pocket Agent · Jarvis 1 (RS1)")
             .setContentText(description).setContentIntent(open)
-            .setLocalOnly(true).setOngoing(true).setOnlyAlertOnce(true)
+            .setDeleteIntent(stop).setLocalOnly(true).setOngoing(true).setOnlyAlertOnce(true)
             .setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
             .addAction(new Notification.Action.Builder(null, "Stop listening", stop).build()).build();
     }
@@ -237,6 +258,7 @@ public final class WakeWordService extends Service {
     }
 
     @Override public void onDestroy() {
+        unregisterReceiver(visibility);
         shutdown();
         super.onDestroy();
     }

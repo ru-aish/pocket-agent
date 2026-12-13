@@ -91,7 +91,8 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
     private final java.util.Map<String, PocketWebUi.Reply> webRequests = new java.util.HashMap<>();
     private final java.util.Map<String, JSONArray> webModelProofs = new java.util.HashMap<>();
     private String pendingVoiceInvitation;
-    private static final Object SYSTEM_DICTATION = new Object();
+    private String systemDictation;
+    private long pendingWake;
     private final Runnable wakeChanged = () -> {
         if (pocketUi != null) pocketUi.event("wake", json("enabled", WakeWordService.enabled(),
             "status", WakeWordService.state(), "available", WakeWordSettings.provisioned(this)));
@@ -191,6 +192,10 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
         AutonomyScheduler.arm(this);
         if(getIntent().getBooleanExtra("openAutonomy",false))root.post(this::autonomyActivity);
         pendingVoiceInvitation = saved == null ? null : saved.getString("voiceInvitation");
+        if (saved != null) {
+            systemDictation = saved.getString("systemDictation");
+            pendingWake = saved.getLong("pendingWake");
+        }
         root.post(() -> handleVoiceInvitation(getIntent()));
     }
     @Override protected void onNewIntent(Intent intent) {
@@ -201,6 +206,8 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
     @Override protected void onSaveInstanceState(Bundle saved) {
         super.onSaveInstanceState(saved);
         saved.putString("voiceInvitation", pendingVoiceInvitation);
+        saved.putString("systemDictation", systemDictation);
+        saved.putLong("pendingWake", pendingWake);
         if (input != null) saved.putString("composeDraft", input.getText().toString());
     }
     private void handleVoiceInvitation(Intent intent) {
@@ -305,6 +312,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
         }
     }
     @Override protected void onDestroy() {
+        if (!isChangingConfigurations()) endSystemDictation();
         if (pocketUi != null) pocketUi.close();
         if (groqCapture != null) groqCapture.close();
         invalidateAccountOperations();
@@ -1843,7 +1851,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
         super.onActivityResult(request, result, data);
         if(request==64001&&pocketUi!=null){pocketUi.fileResult(result,data);return;}
         if (request == DICTATE_MESSAGE) {
-            WakeWordService.resumeAfter(SYSTEM_DICTATION);
+            endSystemDictation();
             if (result == RESULT_OK && data != null) {
                 java.util.ArrayList<String> lines = data.getStringArrayListExtra(android.speech.RecognizerIntent.EXTRA_RESULTS);
                 if (lines != null && !lines.isEmpty()) { input.setText(lines.get(0)); input.requestFocus(); toast("Voice text added. Review it before sending."); }
@@ -1935,11 +1943,13 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
         if (engine.equals("groq")) { startGroqDictation(); return; }
         if (engine.equals("system")) {
             try {
-                WakeWordService.pauseFor(SYSTEM_DICTATION);
+                if (systemDictation != null) return;
+                systemDictation = java.util.UUID.randomUUID().toString();
+                WakeWordService.pauseFor(systemDictation);
                 startActivityForResult(new Intent(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
                     .putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE_MODEL, android.speech.RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                     .putExtra(android.speech.RecognizerIntent.EXTRA_PROMPT, "Speak to Pocket"), DICTATE_MESSAGE);
-            } catch (RuntimeException unavailable) { WakeWordService.resumeAfter(SYSTEM_DICTATION); toast("No system speech recognizer is installed. Choose another speech engine in settings."); }
+            } catch (RuntimeException unavailable) { endSystemDictation(); toast("No system speech recognizer is installed. Choose another speech engine in settings."); }
             return;
         }
         try {
@@ -1947,6 +1957,12 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
             startForegroundService(new Intent(this, VoiceListeningService.class).setAction(VoiceListeningService.ACTION_START));
         } catch (RuntimeException unavailable) { toast("Unable to start voice. Check your voice key and microphone permission."); }
     }
+    private void endSystemDictation() {
+        if (systemDictation == null) return;
+        WakeWordService.resumeAfter(systemDictation);
+        systemDictation = null;
+    }
+
     private void addWakeControls(LinearLayout body) {
         boolean available = WakeWordSettings.provisioned(this);
         body.addView(text(available ? WakeWordSettings.PRIVACY : WakeWordSettings.UNAVAILABLE));
@@ -1956,14 +1972,16 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
 
     private void enableWakeWord() {
         if (!WakeWordSettings.provisioned(this)) { toast(WakeWordSettings.UNAVAILABLE); return; }
+        long request = WakeWordService.request();
         new AlertDialog.Builder(this).setTitle("Enable Jarvis 1 (RS1)?")
             .setMessage(WakeWordSettings.PRIVACY + " This experimental detector can misfire. "
                 + "You can stop it from the notification.")
             .setNegativeButton("Cancel", null)
-            .setPositiveButton("Enable", (dialog, which) -> requestWakePermissions()).show();
+            .setPositiveButton("Enable", (dialog, which) -> requestWakePermissions(request)).show();
     }
 
-    private void requestWakePermissions() {
+    private void requestWakePermissions(long request) {
+        pendingWake = request;
         java.util.ArrayList<String> needed = new java.util.ArrayList<>();
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
             needed.add(Manifest.permission.RECORD_AUDIO);
@@ -1975,7 +1993,9 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
     }
 
     private void startLocalWake() {
-        try { WakeWordService.start(this); }
+        long token = pendingWake;
+        pendingWake = 0;
+        try { WakeWordService.start(this, token); }
         catch (RuntimeException denied) { toast("Android denied background listening"); }
     }
 
@@ -2003,9 +2023,10 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
             else toast("Microphone permission is required for voice");
         }
         if (requestCode == 108) {
-            if (results.length == 0) return;
+            if (results.length == 0) { pendingWake = 0; return; }
             for (int result : results) {
                 if (result != PackageManager.PERMISSION_GRANTED) {
+                    pendingWake = 0;
                     toast("Hey Jarvis needs microphone access and a visible notification");
                     return;
                 }

@@ -42,6 +42,15 @@ public final class JarvisWakeLifecycleDeviceTest {
         assertFalse(SubscriptionVoiceService.isActive());
     }
 
+    @Test public void stopAllInvalidatesAPendingPermissionResponse() {
+        inst.runOnMainSync(() -> {
+            long grantedLater = WakeWordService.request();
+            WakeWordService.disableImmediately(context);
+            assertFalse(WakeWordService.start(context, grantedLater));
+            assertFalse(WakeWordService.enabled());
+        });
+    }
+
     @Test public void cleanBuildHasNoFallbackEvenWithPermissionAndLegacyPrefs() throws Exception {
         assumeFalse(WakeWordSettings.provisioned(context));
         Activity activity = activity();
@@ -54,7 +63,7 @@ public final class JarvisWakeLifecycleDeviceTest {
             assertFalse(WakeWordService.enabled());
             try (JarvisDetector ignored = WakeWordSettings.load(context)) { fail("Missing pack accepted"); }
             catch (java.io.IOException expected) { }
-            inst.runOnMainSync(() -> WakeWordService.start(context));
+            inst.runOnMainSync(() -> WakeWordService.start(context, WakeWordService.request()));
             SystemClock.sleep(750);
             assertFalse(WakeWordService.enabled());
             assertFalse(WakeWordService.isListening());
@@ -66,13 +75,41 @@ public final class JarvisWakeLifecycleDeviceTest {
         }
     }
 
+    // Deliver an actual local fixture event to the same callback as AudioRecord. Reflection
+    // stays in the debug test: no fake provider, test intent or injection hook in production.
+    static Runnable fixtureMatch() throws Exception {
+        Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        try (JarvisDetector detector = WakeWordSettings.load(context)) {
+            short[] pcm = JarvisDetectorDeviceTest.fixture("hey_jarvis");
+            assertTrue(detector.accept(pcm, pcm.length));
+        }
+        java.lang.reflect.Field instance = WakeWordService.class.getDeclaredField("running");
+        java.lang.reflect.Field worker = WakeWordService.class.getDeclaredField("worker");
+        java.lang.reflect.Method ack = WakeWordService.class.getDeclaredMethod("acknowledge", Thread.class);
+        instance.setAccessible(true);
+        worker.setAccessible(true);
+        ack.setAccessible(true);
+        WakeWordService service = (WakeWordService) instance.get(null);
+        Thread session = (Thread) worker.get(service);
+        assertNotNull(session);
+        return () -> {
+            try { ack.invoke(service, session); }
+            catch (ReflectiveOperationException e) { throw new AssertionError(e); }
+        };
+    }
+
     @Test public void provisionedServicePausesForBothOwnersAndStopsFromNotification() throws Exception {
         assumeTrue("RS1 not provisioned", WakeWordSettings.provisioned(context));
         Activity activity = activity();
         Object first = new Object(), second = new Object();
         try {
-            inst.runOnMainSync(() -> WakeWordService.start(context));
+            inst.runOnMainSync(() -> WakeWordService.start(context, WakeWordService.request()));
             waitFor(WakeWordService::isListening);
+            assertLocal();
+            Runnable match = fixtureMatch();
+            inst.runOnMainSync(match);
+            assertTrue(WakeWordService.state().contains("detected"));
+            SystemClock.sleep(400);
             assertLocal();
             inst.runOnMainSync(() -> { WakeWordService.pauseFor(first); WakeWordService.pauseFor(second); });
             assertFalse(WakeWordService.isListening());
@@ -82,6 +119,8 @@ public final class JarvisWakeLifecycleDeviceTest {
             inst.runOnMainSync(() -> WakeWordService.resumeAfter(second));
             waitFor(WakeWordService::isListening);
             assertLocal();
+            inst.runOnMainSync(match);
+            assertFalse("Discard late callbacks from a retired session", WakeWordService.state().contains("detected"));
             StatusBarNotification wake = null;
             for (StatusBarNotification n : context.getSystemService(NotificationManager.class).getActiveNotifications()) {
                 if ("wakeword".equals(n.getNotification().getChannelId())) wake = n;
@@ -90,6 +129,8 @@ public final class JarvisWakeLifecycleDeviceTest {
             assertEquals("Stop listening", wake.getNotification().actions[0].title.toString());
             wake.getNotification().actions[0].actionIntent.send();
             waitFor(() -> !WakeWordService.enabled() && !WakeWordService.isListening());
+            inst.runOnMainSync(match);
+            assertEquals("Off", WakeWordService.state());
             assertLocal();
         } finally {
             inst.runOnMainSync(() -> {

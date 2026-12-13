@@ -51,6 +51,8 @@ public class NativeUiDeviceTest {
             clickConsent("Enable");
             ready(box + ".checked && " + box + ".closest('label').textContent.includes('Listening on this phone')");
             assertTrue(WakeWordService.isListening());
+            InstrumentationRegistry.getInstrumentation().runOnMainSync(JarvisWakeLifecycleDeviceTest.fixtureMatch());
+            ready(box + ".closest('label').textContent.includes('Hey Jarvis detected')");
             android.os.SystemClock.sleep(1200);
             assertFalse(VoiceListeningService.isActive());
             assertFalse(SubscriptionVoiceService.isActive());

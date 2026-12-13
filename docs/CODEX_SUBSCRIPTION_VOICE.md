@@ -1,6 +1,6 @@
 # Codex voice conversation
 
-Branch: `feat/codex-subscription-voice-wake`. **Start Codex voice** in the main chat opens a dedicated Codex voice conversation for that same thread. **Disconnect Codex voice** in the app or **Disconnect voice** in its foreground notification ends it. The old backend toggle is removed and ignored on upgrade; assistant gestures and Hey Jarvis continue using the existing Deepgram/Android voice system.
+Branch: `feat/codex-subscription-voice-wake`. **Start Codex voice** in the main chat opens a dedicated Codex voice conversation for that same thread. **Disconnect Codex voice** in the app or **Disconnect voice** in its foreground notification ends it. The old backend toggle is removed and ignored on upgrade; assistant gestures continue using the Deepgram/Android voice system. [Hey Jarvis](hey-jarvis.md) only acknowledges local detections and starts neither service.
 
 ## Messages, voice invitations, and input source
 
@@ -108,7 +108,7 @@ Tests remain somewhat non-deterministic because the voice model may not delegate
 
 ## Outstanding device validation
 
-A successful APK compile is not sufficient for release. Verify on a physical Android phone: account import/sign-in and expired-token refresh, microphone permission/foreground-service policy, one voice request delegated to Pi and read aloud, a silent invitation and user acceptance without preceding speech, interruption while Pi is busy, two consecutive turns, a pause longer than three seconds, Disconnect voice while Pi keeps working, first-turn STT while connecting, speaker/headset startup, headset connection/disconnection during speech, routing cleanup, wake-word recovery, and the dedicated button, notification disconnect, typed input during the call, and assistant/Hey Jarvis routing remaining on legacy voice. The Codex conversation requires explicit activation.
+A successful APK compile is not sufficient for release. Verify on a physical Android phone: account import/sign-in and expired-token refresh, microphone permission/foreground-service policy, one voice request delegated to Pi and read aloud, a silent invitation and user acceptance without preceding speech, interruption while Pi is busy, two consecutive turns, a pause longer than three seconds, Disconnect voice while Pi keeps working, first-turn STT while connecting, speaker/headset startup, headset connection/disconnection during speech, routing cleanup, wake-word recovery, and the dedicated button, notification disconnect, typed input during the call, and assistant gestures remaining on legacy voice and Hey Jarvis staying local. The Codex conversation requires explicit activation.
 
 Security note: account credentials remain in Android Keystore-encrypted storage; never emit access/refresh tokens in diagnostics or issue/PR descriptions.
 
