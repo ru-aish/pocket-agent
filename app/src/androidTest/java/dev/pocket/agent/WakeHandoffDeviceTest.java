@@ -216,16 +216,35 @@ public final class WakeHandoffDeviceTest {
                 && "running".equals(snapshot.get().optJSONArray("tasks").optJSONObject(before).optString("status")));
             assertEquals(1, endings.get());
 
+            waitUntil(activity::hasWindowFocus);
             // A new local detection can begin after playback. No second grant:
             // simulate a later live Codex delegation and a stopped capture.
             inst.runOnMainSync(() -> {
                 WakeReview gate = new WakeReview();
                 assertTrue(gate.reserve(WakeRoute.CODEX, "initial"));
                 assertFalse(gate.reserve(WakeRoute.CODEX, "initial"));
-                assertTrue(gate.reserve(WakeRoute.CODEX, "later"));
+                assertFalse(gate.reserve(WakeRoute.CODEX, "before-review"));
                 AtomicInteger routed = new AtomicInteger();
+                gate.offer("initial", "Reply only\n", thread -> { assertNull(thread); routed.incrementAndGet(); });
+                assertFalse(gate.reserve(WakeRoute.CODEX, "before-acceptance"));
+                assertFalse(gate.accepted("wrong-session"));
+                assertTrue(gate.accepted("initial"));
+                assertFalse(gate.accepted("initial"));
+                assertTrue(gate.reserve(WakeRoute.CODEX, "later"));
                 gate.offer("later", "Follow up", thread -> { assertNull(thread); routed.incrementAndGet(); });
-                assertEquals(1, routed.get());
+                assertEquals(2, routed.get());
+
+                WakeReview cancelled = new WakeReview();
+                assertTrue(cancelled.reserve(WakeRoute.CODEX, "first"));
+                cancelled.offer("first", "Cancel this review", thread -> routed.incrementAndGet());
+                assertSame(cancelled, activity.wakeReview);
+                assertFalse(cancelled.reserve(WakeRoute.CODEX, "before-tap"));
+                assertFalse(cancelled.accepted("first"));
+                cancelled.close();
+                assertNull(activity.wakeReview);
+                assertFalse(cancelled.accepted("first"));
+                assertFalse(cancelled.reserve(WakeRoute.CODEX, "late"));
+                assertEquals(2, routed.get());
                 test.matched(WakeRoute.SYSTEM);
                 test.current.released();
                 test.current.end(null);

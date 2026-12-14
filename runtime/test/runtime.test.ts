@@ -62,34 +62,50 @@ test('automatic voice speaks through Pi with no tools and restores manual access
  await until(()=>bridge.tools.some(t=>t.name==='phone_capabilities'));
 });
 
-test('reviewed wake hands off once, ends speech before its worker and delivers completion silently',async()=>{
+test('reviewed wake ends the actual model turn on spawn; the voice_end callback can submit another wake',async()=>{
  const bridge=new Bridge(),runtime=new PocketRuntime(bridge);
  const sessionId='11111111-2222-4333-8444-555555555555';
  const send={action:'send',text:'delegate delay=1200',inputSource:'voice',voiceSessionId:sessionId,
    reviewedWakeThread:runtime.state().mainThreadId};
+ const next={action:'send',text:'Hello again',inputSource:'voice',wakeOrigin:true,
+   voiceSessionId:'22222222-2222-4333-8444-555555555555'};
  const voice=()=>bridge.events.filter(e=>e.sessionId===sessionId);
- const main=runtime.main,run=main.continue.bind(main);
- main.continue=async()=>{
-   if(runtime.inReviewedVoiceTurn){
-     const tools=main.agent.state.tools;
-     assert.ok(tools.some(t=>t.name==='phone_capabilities'));
-     const worker=tools.find(t=>t.name==='subagent')!;
-     const join=await worker.execute('join-test',{action:'join',subagentIds:['worker']});
-     assert.ok(join.isError);
+ const main=runtime.main,original=main.agent.streamFunction;
+ let reviewedCalls=0,readyAtEnd=false,acceptedAtEnd=false;
+ main.agent.streamFunction=((model:any,context:any,options:any)=>{
+   if(!runtime.inReviewedVoiceTurn)return original(model,context,options);
+   const stream=new AssistantMessageEventStream();
+   // A second provider request for this turn would stall forever.
+   if(++reviewedCalls>1)return stream;
+   const spawn={type:'toolCall',id:'first',name:'subagent',arguments:{action:'spawn',
+     spawns:[{agent:'phone-operator',label:'One background task',prompt:send.text}]}};
+   const message:any={role:'assistant',content:[spawn,
+     {type:'toolCall',id:'trailing',name:'phone_capabilities',arguments:{}},
+     {...spawn,id:'duplicate'}],api:model.api,provider:model.provider,model:model.id,
+     timestamp:Date.now(),stopReason:'toolUse',usage:{input:0,output:0,cacheRead:0,cacheWrite:0,
+       totalTokens:0,cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}}};
+   stream.push({type:'done',reason:message.stopReason,message});stream.end(message);return stream;
+ }) as any;
+ const emit=bridge.emit.bind(bridge);
+ bridge.emit=(raw:string)=>{
+   emit(raw);
+   const event=JSON.parse(raw);
+   if(event.sessionId===sessionId&&event.type==='voice_end'){
+     readyAtEnd=!runtime.busy&&!runtime.inReviewedVoiceTurn&&runtime.state().tasks[0]?.status==='running';
+     acceptedAtEnd=JSON.parse(runtime.dispatch(JSON.stringify(next))).ok;
    }
-   await run();
  };
  command(runtime,send);
- await until(()=>voice().some(e=>e.type==='voice_end')&&!runtime.busy);
+ await until(()=>voice().some(e=>e.type==='voice_end'));
+ assert.ok(readyAtEnd&&acceptedAtEnd,'next wake must work at voice_end, not eventually');
+ assert.equal(reviewedCalls,1);
  assert.deepEqual(voice().map(e=>e.type),['voice_delta','voice_end']);
  assert.match(voice()[0].text,/worker.*chat/);
  assert.equal(runtime.state().tasks.length,1);
- assert.equal(runtime.state().tasks[0].status,'running');
+ assert.ok(!bridge.tools.some(t=>t.owner==='main'),'no trailing same-batch native call');
+ await until(()=>bridge.events.some(e=>e.sessionId===next.voiceSessionId&&e.type==='voice_end'));
+ assert.ok(runtime.state().messages.some((m:any)=>m.text.includes('Main is responsive: Hello again')));
  assert.equal(JSON.parse(runtime.dispatch(JSON.stringify(send))).ok,false,'never replay the same approved session');
- // No implicit authorization for the next utterance, even while work continues.
- command(runtime,{action:'send',text:'Hello again',inputSource:'voice',wakeOrigin:true,
-   voiceSessionId:'22222222-2222-4333-8444-555555555555'});
- await until(()=>runtime.state().messages.some((m:any)=>m.text.includes('Main is responsive: Hello again')));
  await until(()=>runtime.state().tasks[0]?.status==='completed'&&!runtime.state().active,8000);
  assert.equal(runtime.state().tasks.length,1);
  assert.equal(bridge.state.delivered.length,1);

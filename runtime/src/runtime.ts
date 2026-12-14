@@ -487,10 +487,17 @@ export class PocketRuntime {
           }
         }catch(e){this.reportError(e);}
         finally {
-          if(this.speakingTurn)this.emit({type:'voice_end',sessionId:this.speakingTurn});
+          const sessionId=this.speakingTurn;
+          const handedOff=this.reviewedVoice&&this.main.didHandOff;
           this.speakingTurn=null;
           this.restoreToolsAfterWake();
-          this.busy=false;this.dropPriorImages('main');this.releaseScreen('main');this.save();this.publish();void this.observePending();
+          this.busy=false;this.dropPriorImages('main');this.releaseScreen('main');this.save();this.publish();
+          // Only report speech completion after Pi's finishTurn has actually
+          // relinquished main. A new wake can arrive from the end callback.
+          if(sessionId&&handedOff)
+            this.emit({type:'voice_delta',sessionId,text:"I’ve handed the task to a worker. I’ll post the result in chat."});
+          if(sessionId)this.emit({type:'voice_end',sessionId});
+          void this.observePending();
         }
       }
     } catch(e){this.reportError(e);}
@@ -811,7 +818,7 @@ export class PocketRuntime {
   }
   startTasks(tasks:any[],options:any):any {
     const voiceDispatch=this.reviewedVoice&&options?.initiatedBy==='model'&&!options?.caller;
-    if(voiceDispatch&&(!this.speakingTurn||tasks.length!==1))
+    if(voiceDispatch&&(!this.speakingTurn||this.main.didHandOff||tasks.length!==1))
       throw Error('One background handoff per confirmed voice request; end this turn');
     if(this.totalStarts+tasks.length>1000)throw new Error('Mobile lifetime task budget reached (1000); retained work was preserved');
     for(const task of tasks) {
@@ -822,12 +829,8 @@ export class PocketRuntime {
     const parent=options?.caller?.conversation?.conversationId;
     const thread=typeof parent==='string'?this.workerMainThreads.get(parent)??this.mainThreadId:this.mainThreadId;
     result.starts.forEach((start:{ok:boolean;conversationId?:string},index:number)=>{if(start.ok&&start.conversationId&&(tasks[index]?.kind==='spawn'||!this.workerMainThreads.has(start.conversationId)))this.workerMainThreads.set(start.conversationId,thread);});
-    if(voiceDispatch&&this.speakingTurn&&result.starts.some(start=>start.ok&&start.conversationId)) {
-      const sessionId=this.speakingTurn;
-      this.speakingTurn=null;
-      this.emit({type:'voice_delta',sessionId,text:"I’ve handed the task to a worker. I’ll post the result in chat."});
-      this.emit({type:'voice_end',sessionId});
-    }
+    if(voiceDispatch&&result.starts.some(start=>start.ok&&start.conversationId))
+      this.main.finishAfterHandoff();
     return result;
   }
   async steer(id:string,text:string,caller?:any,initiatedBy:any='model'):Promise<any> {

@@ -109,6 +109,10 @@ public final class AgentService extends Service {
     // Re-check the turn on the main looper after asynchronous startup. Stop can
     // withdraw an unsubmitted utterance; accepted jobs follow normal chat policy.
     static void submitWake(WakeTurn turn, JSONObject command) {
+        submitWake(turn, command, null);
+    }
+
+    static void submitWake(WakeTurn turn, JSONObject command, Runnable firstAccepted) {
         AgentService service = instance;
         if (service == null || service.stopping || service.startup == null) {
             turn.end("Pocket is not ready. Re-enable Hey Jarvis.");
@@ -141,14 +145,18 @@ public final class AgentService extends Service {
                     "voiceSessionId", session, "text", text,
                     reviewedThread == null ? "wakeOrigin" : "reviewedWakeThread",
                     reviewedThread == null ? Boolean.TRUE : reviewedThread);
-                service.host.dispatch(request).whenComplete((reply, error) -> {
-                    if (error == null && reply != null && "wake_paused".equals(reply.optString("code"))) {
-                        service.main.post(() -> {
-                            if (turn.active()) turn.end("Pocket is paused. Send a message in chat to resume.");
-                        });
-                    } else if (error != null || reply == null || !reply.optBoolean("ok"))
+                service.host.dispatch(request).whenComplete((reply, error) -> service.main.post(() -> {
+                    if (!turn.active() || service != instance || service.stopping) return;
+                    if (error == null && reply != null && reply.optBoolean("ok")) {
+                        if (turn.review.accepted(session) && firstAccepted != null) firstAccepted.run();
+                    } else if (error == null && reply != null && "wake_paused".equals(reply.optString("code"))) {
+                        turn.end("Pocket is paused. Send a message in chat to resume.");
+                    } else {
+                        // A rejected first request must never leave a live call connecting.
                         service.publish(Json.obj("type", "voice_error", "sessionId", session));
-                });
+                        if (firstAccepted != null) turn.end("Could not start voice. Check chat.");
+                    }
+                }));
             });
         }));
     }

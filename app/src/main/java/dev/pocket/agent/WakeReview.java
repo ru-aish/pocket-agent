@@ -23,6 +23,7 @@ final class WakeReview {
     private final Handler timer = new Handler(Looper.getMainLooper());
     private final Runnable expire = () -> finish(false);
     private String firstSession, thread;
+    private boolean firstAccepted, closed;
     private long deadline;
     private AlertDialog dialog;
     private Consumer<String> pending;
@@ -47,12 +48,22 @@ final class WakeReview {
     // A null thread means the original reply-only path. Later Codex turns never
     // inherit the initial user's review, even when the live call stays open.
     boolean reserve(WakeRoute route, String session) {
-        if (firstSession != null) return route == WakeRoute.CODEX && !firstSession.equals(session);
+        if (closed) return false;
+        if (firstSession != null)
+            return firstAccepted && route == WakeRoute.CODEX && !firstSession.equals(session);
         firstSession = session;
         return true;
     }
 
+    // The runtime's acceptance, not a tap, opens the live follow-up gate.
+    boolean accepted(String session) {
+        if (closed || firstAccepted || pending != null || !session.equals(firstSession)) return false;
+        firstAccepted = true;
+        return true;
+    }
+
     void offer(String session, String text, Consumer<String> send) {
+        if (closed) return;
         if (!session.equals(firstSession)) { send.accept(null); return; }
         MainActivity activity = atWake.get();
         if (!eligible(activity) || !activity.hasWindowFocus() || activity.wakeReview != null
@@ -87,7 +98,7 @@ final class WakeReview {
         } catch (RuntimeException unavailable) { finish(false); }
     }
 
-    void close() { pending = null; finish(false); }
+    void close() { closed = true; pending = null; finish(false); }
 
     private void finish(boolean tapped) {
         Consumer<String> send = pending;

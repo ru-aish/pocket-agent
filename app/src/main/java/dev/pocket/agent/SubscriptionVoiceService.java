@@ -325,8 +325,6 @@ public final class SubscriptionVoiceService extends Service implements AgentServ
         if (text != null && !text.trim().isEmpty()) {
             if (wakeTurn != null && !wakeTurn.active()) { wakeTurn.end(null); return; }
             lifecycle.initialCaptured(epoch, text);
-            if (wakeTurn != null && wakeTurn.active() && lifecycle.connecting(epoch))
-                connectVoice(epoch);
         } else {
             // A false wake or silence must never turn into an open live call.
             if (wakeTurn != null) { wakeTurn.end("No first request heard"); return; }
@@ -372,7 +370,16 @@ public final class SubscriptionVoiceService extends Service implements AgentServ
     }
 
     private void sendPi(JSONObject command) {
-        if (wakeTurn != null) { AgentService.submitWake(wakeTurn, command); return; }
+        if (wakeTurn != null) {
+            // Neither WebRTC nor later delegations may overtake native review.
+            // Connecting is still true for the first Android transcript only.
+            long epoch = lifecycle.epoch();
+            Runnable firstAccepted = lifecycle.connecting(epoch) ? () -> {
+                if (started && wakeTurn.active() && lifecycle.connecting(epoch)) connectVoice(epoch);
+            } : null;
+            AgentService.submitWake(wakeTurn, command, firstAccepted);
+            return;
+        }
         try {
             startService(new Intent(this, AgentService.class)
                 .setAction(AgentService.ACTION_COMMAND).putExtra("command", command.toString()));
