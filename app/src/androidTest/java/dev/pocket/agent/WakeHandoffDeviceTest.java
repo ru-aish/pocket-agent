@@ -12,6 +12,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import org.json.JSONObject;
 import org.junit.Test;
@@ -41,6 +42,7 @@ public final class WakeHandoffDeviceTest {
         volatile boolean closed;
         volatile String failure;
         private String liveTicket;
+        String expected = "Hello Pocket";
         private final Context context;
         Offline(Context context) { this.context = context; }
 
@@ -56,7 +58,7 @@ public final class WakeHandoffDeviceTest {
                 }
                 @Override void submit(JSONObject command) {
                     assertEquals("voice", command.optString("inputSource"));
-                    assertEquals("Hello Pocket", command.optString("text"));
+                    assertEquals(expected, command.optString("text"));
                     assertEquals(4, command.length()); // action + source + id + transcript, never PCM
                     submissions.incrementAndGet();
                     super.submit(command);
@@ -150,6 +152,101 @@ public final class WakeHandoffDeviceTest {
             inst.runOnMainSync(() -> recognition.transcript("late final must not be sent"));
             assertEquals(1, submissions.get());
             assertEquals(1, replies.get());
+        }
+    }
+
+    private void approveOnce(String expected) {
+        android.app.UiAutomation automation = inst.getUiAutomation();
+        long deadline = SystemClock.elapsedRealtime() + 10000;
+        while (SystemClock.elapsedRealtime() < deadline) {
+            SystemClock.sleep(80);
+            android.view.accessibility.AccessibilityNodeInfo root = automation.getRootInActiveWindow();
+            if (root == null || root.findAccessibilityNodeInfosByText(expected).isEmpty()) continue;
+            for (android.view.accessibility.AccessibilityNodeInfo button : root.findAccessibilityNodeInfosByText("Use tools once")) {
+                if ("Use tools once".equalsIgnoreCase(String.valueOf(button.getText())) && button.isClickable()) {
+                    // Leave the exact native transcript and scope legible in the CI recording.
+                    SystemClock.sleep(900);
+                    assertTrue(button.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK));
+                    return;
+                }
+            }
+        }
+        fail("Missing transcript-bound approval");
+    }
+
+    @Test public void reviewedWakeReturnsToListeningWhileOneWorkerFinishesInChat() throws Exception {
+        boolean isolated = CredentialStore.isEmulator() && app.getPackageName().endsWith(".uipreview")
+            && "scripted".equals(new CredentialStore(app).get().optString("authMode"));
+        if ("true".equals(InstrumentationRegistry.getArguments().getString("requireWakeReview")))
+            assertTrue("Expected isolated scripted CI emulator", isolated);
+        assumeTrue(isolated);
+        waitUntil(() -> !AgentService.isRunning());
+        MainActivity activity = (MainActivity)inst.startActivitySync(new Intent(app, MainActivity.class)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        Offline test = new Offline(app);
+        test.expected = "Delegate delay=8000";
+        AtomicInteger endings = new AtomicInteger();
+        AtomicReference<JSONObject> snapshot = new AtomicReference<>(new JSONObject());
+        AgentService.Observer observer = event -> {
+            if ("state".equals(event.optString("type"))) snapshot.set(event.optJSONObject("state"));
+            if ("voice_end".equals(event.optString("type"))) endings.incrementAndGet();
+        };
+        AgentService.observe(observer);
+        try {
+            activity.startForegroundService(new Intent(activity, AgentService.class).setAction(AgentService.ACTION_START));
+            waitUntil(() -> AgentService.isRunning() && activity.hasWindowFocus()
+                && snapshot.get().optString("mainThreadId").length() == 36);
+            int before = snapshot.get().optJSONArray("tasks").length();
+            int turns = snapshot.get().optInt("mainTurns");
+            inst.runOnMainSync(() -> {
+                test.matched(WakeRoute.SYSTEM);
+                test.current.released();
+                test.recognition.transcript(test.expected);
+                test.recognition.transcript("duplicate final must not start a second task");
+            });
+            approveOnce(test.expected);
+            waitUntil(() -> test.spoken != null || test.failure != null);
+            assertNull(test.failure);
+            assertTrue(test.spoken.contains("worker") && test.spoken.contains("chat"));
+            assertEquals(1, test.replies.get());
+            assertEquals(1, test.submissions.get());
+            test.callback.onDone(test.utterance);
+            waitUntil(() -> test.current == null && test.closed);
+            waitUntil(() -> snapshot.get().optJSONArray("tasks").length() == before + 1
+                && "running".equals(snapshot.get().optJSONArray("tasks").optJSONObject(before).optString("status")));
+            assertEquals(1, endings.get());
+
+            // A new local detection can begin after playback. No second grant:
+            // simulate a later live Codex delegation and a stopped capture.
+            inst.runOnMainSync(() -> {
+                WakeReview gate = new WakeReview();
+                assertTrue(gate.reserve(WakeRoute.CODEX, "initial"));
+                assertFalse(gate.reserve(WakeRoute.CODEX, "initial"));
+                assertTrue(gate.reserve(WakeRoute.CODEX, "later"));
+                AtomicInteger routed = new AtomicInteger();
+                gate.offer("later", "Follow up", thread -> { assertNull(thread); routed.incrementAndGet(); });
+                assertEquals(1, routed.get());
+                test.matched(WakeRoute.SYSTEM);
+                test.current.released();
+                test.current.end(null);
+                test.recognition.transcript("stopped");
+                assertEquals(2, test.captures.get());
+                assertEquals(1, test.submissions.get());
+            });
+            waitUntil(() -> snapshot.get().optInt("mainTurns") >= turns + 2 && !snapshot.get().optBoolean("busy")
+                && snapshot.get().optJSONArray("messages").toString().contains("Worker finished:"));
+            assertEquals("completed", snapshot.get().optJSONArray("tasks").optJSONObject(before).optString("status"));
+            assertEquals(before + 1, snapshot.get().optJSONArray("tasks").length());
+            assertEquals(turns + 2, snapshot.get().optInt("mainTurns"));
+            assertEquals(1, endings.get());
+            assertEquals(1, test.replies.get());
+            SystemClock.sleep(900);
+        } finally {
+            AgentService.unobserve(observer);
+            inst.runOnMainSync(() -> { if (test.current != null) test.current.end(null); });
+            app.stopService(new Intent(app, AgentService.class));
+            waitUntil(() -> !AgentService.isRunning() && RuntimeOwner.peekHost() == null);
+            activity.finish();
         }
     }
 

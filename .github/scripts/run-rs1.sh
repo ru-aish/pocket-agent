@@ -13,7 +13,7 @@ device shell svc wifi disable
 device shell svc data disable
 device shell input keyevent KEYCODE_WAKEUP
 device shell wm dismiss-keyguard
-device shell screenrecord --size 720x1280 --bit-rate 1800000 --time-limit 90 /sdcard/rs1.mp4 &
+device shell screenrecord --size 720x1280 --bit-rate 1800000 --time-limit 165 /sdcard/rs1.mp4 &
 recording=$!
 finish() {
   device shell pkill -INT screenrecord || true
@@ -24,7 +24,12 @@ trap finish EXIT
 classes=dev.pocket.agent.NativeUiDeviceTest#localWakeRequiresProvisioningAndExplicitConsent
 classes+=,dev.pocket.agent.JarvisDetectorDeviceTest,dev.pocket.agent.JarvisWakeLifecycleDeviceTest
 classes+=,dev.pocket.agent.WakeWordSettingsDeviceTest,dev.pocket.agent.WakeHandoffDeviceTest
-device shell am instrument -w -r -e class "$classes" \
+device shell am instrument -w -r -e requireWakeReview true -e class "$classes" \
   "$app.test/androidx.test.runner.AndroidJUnitRunner" | tee rs1-evidence/result.txt
 grep -Eq 'OK \([1-9][0-9]* tests?\)' rs1-evidence/result.txt
 if grep -Eq 'FAILURES|INSTRUMENTATION_FAILED|Process crashed' rs1-evidence/result.txt; then exit 1; fi
+grep -Fq 'test=reviewedWakeReturnsToListeningWhileOneWorkerFinishesInChat' rs1-evidence/result.txt
+git rev-parse HEAD > rs1-evidence/SOURCE_COMMIT.txt
+trap - EXIT
+finish
+test -s rs1-evidence/no-model.mp4

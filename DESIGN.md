@@ -149,7 +149,9 @@ header and composer stay available through long messages.
   of AI-provider setup. Missing keys open Voice settings. Groq protocol follows
   the phone-control Groq implementation (SinCosMay/phone-control), using whisper-large-v3-turbo.
   Native Voice starts the existing VoiceListeningService. [Hey Jarvis (Spring)](docs/hey-jarvis.md)
-  is an opt-in feature for privately provisioned debug builds; matches only acknowledge locally.
+  is opt-in for privately provisioned debug builds. Sound only stays local. Start voice
+  hands off fresh speech for a reply. A one-time native review in visible, unlocked Pocket
+  can send that transcript through the existing tool-capable manual voice path.
   Clean installs and release builds show it as unavailable.
 - Activity: full-screen native view, grouped schedules, approvals, and compact
   run results. Raw output is behind View details. nextAt is formatted in local

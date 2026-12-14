@@ -36,7 +36,8 @@ enum WakeRoute {
             : "One request and a spoken reply, then back to local listening.")
             + " Speak after the cue. Speech and replies may go online. Your configured agent gets the transcript automatically, "
             + "without review. Starts Pocket. Anyone nearby or a false wake can send a request and hear replies "
-            + "from your chat, even when locked. For actions, use manual chat.";
+            + "from your chat, even when locked. Only tapping Use tools once on the first transcript "
+            + "in unlocked, visible Pocket lets that request use manual chat tools and workers.";
     }
 
     // Stable across normal OAuth rotation; changes on provider or account replacement.

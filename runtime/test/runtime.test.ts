@@ -62,6 +62,63 @@ test('automatic voice speaks through Pi with no tools and restores manual access
  await until(()=>bridge.tools.some(t=>t.name==='phone_capabilities'));
 });
 
+test('reviewed wake hands off once, ends speech before its worker and delivers completion silently',async()=>{
+ const bridge=new Bridge(),runtime=new PocketRuntime(bridge);
+ const sessionId='11111111-2222-4333-8444-555555555555';
+ const send={action:'send',text:'delegate delay=1200',inputSource:'voice',voiceSessionId:sessionId,
+   reviewedWakeThread:runtime.state().mainThreadId};
+ const voice=()=>bridge.events.filter(e=>e.sessionId===sessionId);
+ const main=runtime.main,run=main.continue.bind(main);
+ main.continue=async()=>{
+   if(runtime.inReviewedVoiceTurn){
+     const tools=main.agent.state.tools;
+     assert.ok(tools.some(t=>t.name==='phone_capabilities'));
+     const worker=tools.find(t=>t.name==='subagent')!;
+     const join=await worker.execute('join-test',{action:'join',subagentIds:['worker']});
+     assert.ok(join.isError);
+   }
+   await run();
+ };
+ command(runtime,send);
+ await until(()=>voice().some(e=>e.type==='voice_end')&&!runtime.busy);
+ assert.deepEqual(voice().map(e=>e.type),['voice_delta','voice_end']);
+ assert.match(voice()[0].text,/worker.*chat/);
+ assert.equal(runtime.state().tasks.length,1);
+ assert.equal(runtime.state().tasks[0].status,'running');
+ assert.equal(JSON.parse(runtime.dispatch(JSON.stringify(send))).ok,false,'never replay the same approved session');
+ // No implicit authorization for the next utterance, even while work continues.
+ command(runtime,{action:'send',text:'Hello again',inputSource:'voice',wakeOrigin:true,
+   voiceSessionId:'22222222-2222-4333-8444-555555555555'});
+ await until(()=>runtime.state().messages.some((m:any)=>m.text.includes('Main is responsive: Hello again')));
+ await until(()=>runtime.state().tasks[0]?.status==='completed'&&!runtime.state().active,8000);
+ assert.equal(runtime.state().tasks.length,1);
+ assert.equal(bridge.state.delivered.length,1);
+ assert.equal(bridge.state.workers[0].generations[0].receipts.model,true);
+ assert.equal(runtime.state().messages.filter((m:any)=>m.role==='assistant'&&m.text.startsWith('Worker finished:')).length,1);
+ assert.deepEqual(voice().map(e=>e.type),['voice_delta','voice_end']);
+ assert.equal(bridge.events.filter(e=>e.type==='voice_end').length,2);
+ assert.equal(bridge.events.filter(e=>e.type==='voice_announce').length,0);
+});
+
+test('reviewed voice still rejects stale, automatic, interrupted or malformed commands and never restores queued consent',async()=>{
+ const bridge=new Bridge(),runtime=new PocketRuntime(bridge);
+ const send={action:'send',text:'phone capabilities',inputSource:'voice',voiceSessionId:'11111111-2222-4333-8444-555555555555',
+   reviewedWakeThread:runtime.state().mainThreadId};
+ for(const extra of [{reviewedWakeThread:'different'},{wakeOrigin:true},{inputSource:'typed'},{conversationId:'other'},{voiceSessionId:''}]){
+   assert.equal(JSON.parse(runtime.dispatch(JSON.stringify({...send,...extra}))).ok,false);
+ }
+ assert.equal(bridge.tools.length,0);
+ command(runtime,send);
+ await until(()=>bridge.events.some(e=>e.type==='voice_end'));
+ assert.deepEqual(bridge.tools.map(t=>t.name),['phone_capabilities']);
+ assert.equal(bridge.events.filter(e=>e.type==='voice_delta'&&e.text.startsWith('Tool result:')).length,1);
+ assert.ok(!runtime.inReviewedVoiceTurn);
+ bridge.state={...bridge.state,busy:true,inbox:[{...send,type:'user',reviewedVoice:true}]};
+ const restored=new PocketRuntime(bridge);
+ assert.equal((restored as any).inbox.length,0);
+ assert.equal(JSON.parse(restored.dispatch(JSON.stringify(send))).code,'wake_paused');
+});
+
 test('a clean idle runtime close allows a fresh wake after restart without replaying speech',async()=>{
  const bridge=new Bridge(),first=new PocketRuntime(bridge);
  const send={action:'send',inputSource:'voice',text:'Hello again',wakeOrigin:true,voiceSessionId:'aaaaaaaa-1111-4111-8111-111111111111'};

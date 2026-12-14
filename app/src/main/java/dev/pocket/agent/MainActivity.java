@@ -231,6 +231,11 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
             pendingVoiceInvitation = null;
         } else requestVoiceConversation();
     }
+    WakeReview wakeReview;
+    String wakeThread() { return state.optString("mainThreadId"); }
+    @Override protected void onResume() { super.onResume(); WakeReview.resumed(this); }
+    @Override protected void onPause() { WakeReview.paused(this); super.onPause(); }
+
     @Override protected void onStart() {
         super.onStart();
         WakeWordService.observe(wakeChanged);

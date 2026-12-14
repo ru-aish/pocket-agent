@@ -114,9 +114,18 @@ public final class AgentService extends Service {
             turn.end("Pocket is not ready. Re-enable Hey Jarvis.");
             return;
         }
-        // Recover the existing runtime before a fresh submission, never replay an
-        // already-dispatched utterance. The turn may be withdrawn during recovery.
         if (!turn.active()) return;
+        // Freeze only a final voice transcript. Never forward a provider-supplied
+        // command, extra fields, or an authorization claim from an Intent.
+        String session = command.optString("voiceSessionId");
+        String text = command.optString("text").trim();
+        if (!"send".equals(command.optString("action")) || !"voice".equals(command.optString("inputSource"))
+                || !session.matches("[a-f0-9-]{36}") || text.isEmpty()) {
+            turn.end("Invalid voice request");
+            return;
+        }
+        // Reserve before async startup: a later live delegation may be ready first.
+        if (!turn.review.reserve(turn.route, session)) return;
         if (service.host.terminalFailure()) service.startup = service.host.recover();
         service.startup.whenComplete((ignored, failure) -> service.main.post(() -> {
             if (!turn.active()) return;
@@ -124,16 +133,22 @@ public final class AgentService extends Service {
                 turn.end("Pocket stopped");
                 return;
             }
-            try { command.put("wakeOrigin", true); }
-            catch (org.json.JSONException invalid) { turn.end("Unable to submit speech"); return; }
-            service.host.dispatch(command).whenComplete((reply, error) -> {
-                if (error == null && reply != null && "wake_paused".equals(reply.optString("code"))) {
-                    service.main.post(() -> {
-                        if (turn.active()) turn.end("Pocket is paused. Send a message in chat to resume.");
-                    });
-                } else if (error != null || reply == null || !reply.optBoolean("ok"))
-                    service.publish(Json.obj("type", "voice_error",
-                        "sessionId", command.optString("voiceSessionId")));
+            turn.review.offer(session, text, reviewedThread -> {
+                if (!turn.active() || service != instance || service.stopping) return;
+                // Reviewed input uses the ordinary manual voice path. The thread
+                // pin narrows its scope; no additional tools or grants are added.
+                JSONObject request = Json.obj("action", "send", "inputSource", "voice",
+                    "voiceSessionId", session, "text", text,
+                    reviewedThread == null ? "wakeOrigin" : "reviewedWakeThread",
+                    reviewedThread == null ? Boolean.TRUE : reviewedThread);
+                service.host.dispatch(request).whenComplete((reply, error) -> {
+                    if (error == null && reply != null && "wake_paused".equals(reply.optString("code"))) {
+                        service.main.post(() -> {
+                            if (turn.active()) turn.end("Pocket is paused. Send a message in chat to resume.");
+                        });
+                    } else if (error != null || reply == null || !reply.optBoolean("ok"))
+                        service.publish(Json.obj("type", "voice_error", "sessionId", session));
+                });
             });
         }));
     }

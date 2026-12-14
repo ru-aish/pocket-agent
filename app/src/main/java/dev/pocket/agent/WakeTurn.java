@@ -14,6 +14,7 @@ import java.util.UUID;
 final class WakeTurn {
     static final String EXTRA = "dev.pocket.agent.WAKE_TURN";
     final WakeRoute route;
+    final WakeReview review = new WakeReview();
     private final String nonce = UUID.randomUUID().toString();
     interface Host {
         boolean permits(WakeTurn candidate);
@@ -95,6 +96,7 @@ final class WakeTurn {
     void end(String message) {
         if (closed) return;
         closed = true;
+        review.close();
         timer.removeCallbacks(expire);
         try {
             if (cancel != null) cancel.run();
