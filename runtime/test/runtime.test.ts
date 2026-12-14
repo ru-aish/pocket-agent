@@ -72,6 +72,7 @@ test('reviewed wake ends the actual model turn on spawn; the voice_end callback 
  const voice=()=>bridge.events.filter(e=>e.sessionId===sessionId);
  const main=runtime.main,original=main.agent.streamFunction;
  let reviewedCalls=0,readyAtEnd=false,acceptedAtEnd=false;
+ let workerAtEnd:{conversationId:string,status:string}|undefined;
  main.agent.streamFunction=((model:any,context:any,options:any)=>{
    if(!runtime.inReviewedVoiceTurn)return original(model,context,options);
    const stream=new AssistantMessageEventStream();
@@ -91,13 +92,20 @@ test('reviewed wake ends the actual model turn on spawn; the voice_end callback 
    emit(raw);
    const event=JSON.parse(raw);
    if(event.sessionId===sessionId&&event.type==='voice_end'){
-     readyAtEnd=!runtime.busy&&!runtime.inReviewedVoiceTurn&&runtime.state().tasks[0]?.status==='running';
+     readyAtEnd=!runtime.busy&&!runtime.inReviewedVoiceTurn;
+     workerAtEnd=runtime.state().tasks[0];
      acceptedAtEnd=JSON.parse(runtime.dispatch(JSON.stringify(next))).ok;
    }
  };
  command(runtime,send);
  await until(()=>voice().some(e=>e.type==='voice_end'));
- assert.ok(readyAtEnd&&acceptedAtEnd,'next wake must work at voice_end, not eventually');
+ assert.ok(readyAtEnd,'main must be released at voice_end');
+ assert.ok(acceptedAtEnd,'next wake must work at voice_end, not eventually');
+ // Pi reserves synchronously but binds the worker session on setImmediate.
+ // Speech must not wait for that scheduler tick, let alone for completion.
+ assert.ok(workerAtEnd);
+ assert.equal(workerAtEnd.status,'queued');
+ const workerId=workerAtEnd.conversationId;
  assert.equal(reviewedCalls,1);
  assert.deepEqual(voice().map(e=>e.type),['voice_delta','voice_end']);
  assert.match(voice()[0].text,/worker.*chat/);
@@ -108,6 +116,11 @@ test('reviewed wake ends the actual model turn on spawn; the voice_end callback 
  assert.equal(JSON.parse(runtime.dispatch(JSON.stringify(send))).ok,false,'never replay the same approved session');
  await until(()=>runtime.state().tasks[0]?.status==='completed'&&!runtime.state().active,8000);
  assert.equal(runtime.state().tasks.length,1);
+ assert.equal(runtime.state().tasks[0].conversationId,workerId);
+ const stages=bridge.events.filter(e=>e.type==='state'&&e.state.tasks[0]?.conversationId===workerId)
+   .map(e=>e.state.tasks[0].status);
+ assert.deepEqual([...new Set(stages)],['queued','running','completed']);
+ assert.deepEqual(bridge.tools.map(t=>[t.owner,t.name]),[[workerId,'phone_capabilities']]);
  assert.equal(bridge.state.delivered.length,1);
  assert.equal(bridge.state.workers[0].generations[0].receipts.model,true);
  assert.equal(runtime.state().messages.filter((m:any)=>m.role==='assistant'&&m.text.startsWith('Worker finished:')).length,1);
