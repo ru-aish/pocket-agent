@@ -121,24 +121,12 @@ public final class InstantVoiceCaptureDeviceTest {
         }
     }
 
-    @Test public void wakeTailIsSentAheadOfLiveMicFrames() throws Exception {
-        Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
-        requireMicrophonePermission(context);
-        FakeConnector network = new FakeConnector();
-        DeepgramVoice voice = new DeepgramVoice(context, "test-only", new SilentCallback(),
-            network, "wss://api.deepgram.com/v2/listen");
-        network.voice = voice;
-        byte[] wake = new byte[5120];
-        java.util.Arrays.fill(wake, (byte) 42);
-        try {
-            voice.primeWakePcm(wake);
-            assertEquals(5120, voice.bufferedInputBytes());
-            voice.listen();
-            network.accept();
-            waitUntil(() -> network.socket.audio.size() >= 2, 5000);
-            assertArrayEquals(java.util.Arrays.copyOfRange(wake, 0, 2560), network.socket.audio.get(0));
-            assertArrayEquals(java.util.Arrays.copyOfRange(wake, 2560, 5120), network.socket.audio.get(1));
-        } finally { voice.close(); }
+    @Test public void legacyWakeAudioPrimingMethodsAreRemoved() {
+        for (Class<?> type : new Class<?>[]{DeepgramVoice.class, AndroidShortSpeechRecognizer.class}) {
+            for (java.lang.reflect.Method method : type.getDeclaredMethods()) {
+                assertFalse(method.getName().equals("primeWakePcm") || method.getName().equals("primePcm"));
+            }
+        }
     }
 
     @Test public void permanentDeepgramAuthorizationFailureDoesNotRetryCapture() throws Exception {

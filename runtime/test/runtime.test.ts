@@ -29,6 +29,197 @@ class Bridge implements NativeBridge {
 async function until(fn:()=>any,timeout=4000):Promise<void>{const end=Date.now()+timeout;while(!fn()){if(Date.now()>end)throw new Error('Timed out');await delay(10);}}
 const command=(r:PocketRuntime,cmd:any)=>assert.equal(JSON.parse(r.dispatch(JSON.stringify(cmd))).ok,true);
 
+test('automatic voice speaks through Pi with no tools and restores manual access',async()=>{
+ const bridge=new Bridge(),runtime=new PocketRuntime(bridge);
+ const id='11111111-2222-4333-8444-555555555555';
+ const main=runtime.main,run=main.continue.bind(main);
+ const names=()=>main.agent.state.tools.map((tool:any)=>tool.name);
+ assert.ok(names().includes('phone_shell')&&names().includes('subagent'));
+ let captures=0;
+ main.continue=async()=>{
+   captures++;assert.deepEqual(names(),[]);
+   (runtime as any).configureSessionTools(main); // asynchronous MCP refresh cannot re-enable tools
+   assert.deepEqual(names(),[]);
+   await run();
+ };
+ command(runtime,{action:'send',inputSource:'voice',text:'Hello from the room',voiceSessionId:id,wakeOrigin:true});
+ await until(()=>bridge.events.some(e=>e.sessionId===id&&e.type==='voice_end'));
+ assert.equal(captures,1);
+ assert.ok(bridge.events.some(e=>e.sessionId===id&&e.type==='voice_delta'&&e.text.includes('Hello from the room')));
+ assert.deepEqual(bridge.tools,[]);assert.ok(names().includes('phone_shell')&&names().includes('subagent'));
+ assert.ok(runtime.state().messages.some((m:any)=>m.text.includes('unverified speech')));
+ const visibleToTools=await main.agent.transformContext!(main.messages);
+ assert.ok(!visibleToTools.some((m:any)=>m.role!=='system'&&messageText(m).includes('Hello from the room')));
+ const wakeMessages=main.messages.filter((m:any)=>m.wakeOrigin);
+ assert.deepEqual(wakeMessages.map((m:any)=>m.role),['user','assistant']);
+ const typed={role:'user',inputSource:'typed',content:'[Hands-free · unverified speech] typed example',timestamp:1};
+ const voice={...typed,inputSource:'voice'};
+ assert.deepEqual(await main.agent.transformContext!([wakeMessages[1],typed,voice] as any),[typed,voice]);
+ const restored=new PocketRuntime(bridge);
+ assert.ok(!((await restored.main.agent.transformContext!(restored.main.messages)).some((m:any)=>m.wakeOrigin)));
+ main.continue=run;
+ command(runtime,{action:'send',inputSource:'typed',text:'phone capabilities'});
+ await until(()=>bridge.tools.some(t=>t.name==='phone_capabilities'));
+});
+
+test('reviewed wake ends the actual model turn on spawn; the voice_end callback can submit another wake',async()=>{
+ const bridge=new Bridge(),runtime=new PocketRuntime(bridge);
+ const sessionId='11111111-2222-4333-8444-555555555555';
+ const send={action:'send',text:'delegate delay=1200',inputSource:'voice',voiceSessionId:sessionId,
+   reviewedWakeThread:runtime.state().mainThreadId};
+ const next={action:'send',text:'Hello again',inputSource:'voice',wakeOrigin:true,
+   voiceSessionId:'22222222-2222-4333-8444-555555555555'};
+ const voice=()=>bridge.events.filter(e=>e.sessionId===sessionId);
+ const main=runtime.main,original=main.agent.streamFunction;
+ let reviewedCalls=0,readyAtEnd=false,acceptedAtEnd=false;
+ let workerAtEnd:{conversationId:string,status:string}|undefined;
+ main.agent.streamFunction=((model:any,context:any,options:any)=>{
+   if(!runtime.inReviewedVoiceTurn)return original(model,context,options);
+   const stream=new AssistantMessageEventStream();
+   // A second provider request for this turn would stall forever.
+   if(++reviewedCalls>1)return stream;
+   const spawn={type:'toolCall',id:'first',name:'subagent',arguments:{action:'spawn',
+     spawns:[{agent:'phone-operator',label:'One background task',prompt:send.text}]}};
+   const message:any={role:'assistant',content:[spawn,
+     {type:'toolCall',id:'trailing',name:'phone_capabilities',arguments:{}},
+     {...spawn,id:'duplicate'}],api:model.api,provider:model.provider,model:model.id,
+     timestamp:Date.now(),stopReason:'toolUse',usage:{input:0,output:0,cacheRead:0,cacheWrite:0,
+       totalTokens:0,cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}}};
+   stream.push({type:'done',reason:message.stopReason,message});stream.end(message);return stream;
+ }) as any;
+ const emit=bridge.emit.bind(bridge);
+ bridge.emit=(raw:string)=>{
+   emit(raw);
+   const event=JSON.parse(raw);
+   if(event.sessionId===sessionId&&event.type==='voice_end'){
+     readyAtEnd=!runtime.busy&&!runtime.inReviewedVoiceTurn;
+     workerAtEnd=runtime.state().tasks[0];
+     acceptedAtEnd=JSON.parse(runtime.dispatch(JSON.stringify(next))).ok;
+   }
+ };
+ command(runtime,send);
+ await until(()=>voice().some(e=>e.type==='voice_end'));
+ assert.ok(readyAtEnd,'main must be released at voice_end');
+ assert.ok(acceptedAtEnd,'next wake must work at voice_end, not eventually');
+ // Pi reserves synchronously but binds the worker session on setImmediate.
+ // Speech must not wait for that scheduler tick, let alone for completion.
+ assert.ok(workerAtEnd);
+ assert.equal(workerAtEnd.status,'queued');
+ const workerId=workerAtEnd.conversationId;
+ assert.equal(reviewedCalls,1);
+ assert.deepEqual(voice().map(e=>e.type),['voice_delta','voice_end']);
+ assert.match(voice()[0].text,/worker.*chat/);
+ assert.equal(runtime.state().tasks.length,1);
+ assert.ok(!bridge.tools.some(t=>t.owner==='main'),'no trailing same-batch native call');
+ await until(()=>bridge.events.some(e=>e.sessionId===next.voiceSessionId&&e.type==='voice_end'));
+ assert.ok(runtime.state().messages.some((m:any)=>m.text.includes('Main is responsive: Hello again')));
+ assert.equal(JSON.parse(runtime.dispatch(JSON.stringify(send))).ok,false,'never replay the same approved session');
+ await until(()=>runtime.state().tasks[0]?.status==='completed'&&!runtime.state().active,8000);
+ assert.equal(runtime.state().tasks.length,1);
+ assert.equal(runtime.state().tasks[0].conversationId,workerId);
+ const stages=bridge.events.filter(e=>e.type==='state'&&e.state.tasks[0]?.conversationId===workerId)
+   .map(e=>e.state.tasks[0].status);
+ assert.deepEqual([...new Set(stages)],['queued','running','completed']);
+ assert.deepEqual(bridge.tools.map(t=>[t.owner,t.name]),[[workerId,'phone_capabilities']]);
+ assert.equal(bridge.state.delivered.length,1);
+ assert.equal(bridge.state.workers[0].generations[0].receipts.model,true);
+ assert.equal(runtime.state().messages.filter((m:any)=>m.role==='assistant'&&m.text.startsWith('Worker finished:')).length,1);
+ assert.deepEqual(voice().map(e=>e.type),['voice_delta','voice_end']);
+ assert.equal(bridge.events.filter(e=>e.type==='voice_end').length,2);
+ assert.equal(bridge.events.filter(e=>e.type==='voice_announce').length,0);
+});
+
+test('reviewed voice still rejects stale, automatic, interrupted or malformed commands and never restores queued consent',async()=>{
+ const bridge=new Bridge(),runtime=new PocketRuntime(bridge);
+ const send={action:'send',text:'phone capabilities',inputSource:'voice',voiceSessionId:'11111111-2222-4333-8444-555555555555',
+   reviewedWakeThread:runtime.state().mainThreadId};
+ for(const extra of [{reviewedWakeThread:'different'},{wakeOrigin:true},{inputSource:'typed'},{conversationId:'other'},{voiceSessionId:''}]){
+   assert.equal(JSON.parse(runtime.dispatch(JSON.stringify({...send,...extra}))).ok,false);
+ }
+ assert.equal(bridge.tools.length,0);
+ command(runtime,send);
+ await until(()=>bridge.events.some(e=>e.type==='voice_end'));
+ assert.deepEqual(bridge.tools.map(t=>t.name),['phone_capabilities']);
+ assert.equal(bridge.events.filter(e=>e.type==='voice_delta'&&e.text.startsWith('Tool result:')).length,1);
+ assert.ok(!runtime.inReviewedVoiceTurn);
+ bridge.state={...bridge.state,busy:true,inbox:[{...send,type:'user',reviewedVoice:true}]};
+ const restored=new PocketRuntime(bridge);
+ assert.equal((restored as any).inbox.length,0);
+ assert.equal(JSON.parse(restored.dispatch(JSON.stringify(send))).code,'wake_paused');
+});
+
+test('a clean idle runtime close allows a fresh wake after restart without replaying speech',async()=>{
+ const bridge=new Bridge(),first=new PocketRuntime(bridge);
+ const send={action:'send',inputSource:'voice',text:'Hello again',wakeOrigin:true,voiceSessionId:'aaaaaaaa-1111-4111-8111-111111111111'};
+ command(first,send);
+ await until(()=>bridge.events.some(e=>e.sessionId===send.voiceSessionId&&e.type==='voice_end')&&!first.busy);
+ await (first as any).prepareShutdown();
+ assert.ok(bridge.events.some(e=>e.type==='shutdown_ready'&&e.clean));
+ assert.equal(bridge.state.mainPaused,false);
+ const next=new PocketRuntime(bridge);
+ assert.equal((next as any).inbox.length,0);
+ const id='bbbbbbbb-1111-4111-8111-111111111111';
+ command(next,{...send,voiceSessionId:id});
+ await until(()=>bridge.events.some(e=>e.sessionId===id&&e.type==='voice_end'));
+ assert.deepEqual(bridge.events.filter(e=>e.type==='voice_end').map(e=>e.sessionId),[send.voiceSessionId,id]);
+ assert.deepEqual(bridge.tools,[]);
+});
+
+test('idle shutdown preserves an explicit stop and never reopens pending or interrupted work',async()=>{
+ for(const mode of ['stop','pending','interrupted'] as const){
+   const bridge=new Bridge();
+   if(mode==='interrupted')bridge.state={busy:true,inbox:[]};
+   const before=new PocketRuntime(bridge),internal=before as any;
+   if(mode==='stop')command(before,{action:'stop_all'});
+   if(mode==='pending')internal.inbox.push({type:'user',text:'pending old message'});
+   if(mode==='interrupted'){
+     assert.equal(before.mainInterrupted,true);
+     assert.equal(bridge.state.mainInterrupted,true);
+     const again=new PocketRuntime(bridge);
+     assert.equal(again.mainInterrupted,true);
+     const wake={action:'send',inputSource:'voice',text:'blocked',wakeOrigin:true,voiceSessionId:'cccccccc-1111-4111-8111-111111111111'};
+     assert.equal(JSON.parse(again.dispatch(JSON.stringify(wake))).code,'wake_paused');
+   }
+   await internal.prepareShutdown();
+   assert.equal(bridge.state.mainPaused,true,mode);
+   const after=new PocketRuntime(bridge);
+   const send={action:'send',inputSource:'voice',text:'Hello again',wakeOrigin:true,voiceSessionId:'aaaaaaaa-1111-4111-8111-111111111111'};
+   assert.equal(JSON.parse(after.dispatch(JSON.stringify(send))).code,'wake_paused',mode);
+   assert.equal(after.state().mainPaused,true);
+   assert.ok(!bridge.events.some(e=>e.type==='voice_end'));
+ }
+});
+
+test('restored queue drain does not acknowledge a prior interruption for hands-free voice',async()=>{
+ const bridge=new Bridge();
+ bridge.state={busy:true,inbox:[{type:'user',text:'already queued',inputSource:'typed'}]};
+ const runtime=new PocketRuntime(bridge);
+ await until(()=>runtime.state().mainTurns===1&&!runtime.busy);
+ const wake={action:'send',inputSource:'voice',text:'Hello',wakeOrigin:true,voiceSessionId:'cccccccc-1111-4111-8111-111111111111'};
+ assert.equal(JSON.parse(runtime.dispatch(JSON.stringify(wake))).code,'wake_paused');
+ command(runtime,{action:'send',text:'I am back'});
+ await until(()=>runtime.state().mainTurns===2&&!runtime.busy);
+ command(runtime,wake);
+ await until(()=>bridge.events.some(e=>e.type==='voice_end'&&e.sessionId===wake.voiceSessionId));
+});
+
+test('a wake cannot queue behind an unrelated job or reopen after process death',async()=>{
+ const bridge=new Bridge(),runtime=new PocketRuntime(bridge);
+ const voice={action:'send',inputSource:'voice',text:'Hello',wakeOrigin:true,voiceSessionId:'11111111-2222-4333-8444-555555555555'};
+ assert.equal(JSON.parse(runtime.dispatch(JSON.stringify({...voice,inputSource:'typed'}))).ok,false);
+ runtime.busy=true;
+ assert.equal(JSON.parse(runtime.dispatch(JSON.stringify(voice))).ok,false);
+ runtime.busy=false;
+ (runtime as any).mainPaused=true;
+ assert.equal(JSON.parse(runtime.dispatch(JSON.stringify(voice))).ok,false);
+ assert.equal((runtime as any).mainPaused,true);
+ (runtime as any).mainPaused=false;
+ assert.equal(JSON.parse(runtime.dispatch(JSON.stringify({...voice,conversationId:'worker'}))).ok,false);
+ bridge.state={...bridge.state,inbox:[{type:'user',...voice}]};
+ const restored=new PocketRuntime(bridge);
+ assert.equal((restored as any).inbox.length,0);
+});
+
 test('previous main chats reopen with their context and accept further messages',async()=>{
  class ChatBridge extends Bridge {
   readonly chats=new Map<string,Array<{role:'user'|'assistant';text:string;timestamp:number}>>();
@@ -793,6 +984,15 @@ test('main inference never starts until its delivery checkpoint is durable',asyn
  await internal.pump();
  assert.equal(continues,1);
  assert.equal(internal.inbox.length,0);
+ const voiceSessionId='33333333-3333-4333-8444-555555555555';
+ internal.inbox.push({type:'user',text:'do not retry later',inputSource:'voice',wakeOrigin:true,voiceSessionId});
+ bridge.fail=true;
+ await internal.pump();
+ assert.ok(bridge.events.some(e=>e.type==='voice_error'&&e.sessionId===voiceSessionId));
+ assert.equal(internal.inbox.length,0);
+ bridge.fail=false;
+ await internal.pump();
+ assert.equal(continues,1);
 });
 
 test('stop all always clears its stopping latch when cancellation or abort setup fails',async()=>{

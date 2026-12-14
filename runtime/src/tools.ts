@@ -256,6 +256,9 @@ export function subagentTool(app:any,parent?:any):any {
       const invocation=parseSubagentInvocation(normalizeMobileSubagentInvocation(params),{maxTasks:4});
       if('error' in invocation) return toolResult({action:params.action,error:invocation.error});
       const r=app.runtime,caller=owner(), action=invocation.action;
+      if(!parent&&app.inReviewedVoiceTurn&&(action==='join'||
+          (action==='spawn'&&invocation.spawns.length!==1)||(action==='resume'&&invocation.resumes.length!==1)))
+        return toolResult({isError:true,action,error:'Delegate one task asynchronously and end the turn; completion arrives in chat.'});
       let results:any[]=[];
       switch(action) {
         case 'models': {

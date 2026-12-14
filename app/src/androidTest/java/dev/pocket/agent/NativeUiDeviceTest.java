@@ -20,6 +20,144 @@ import static org.junit.Assert.*;
 public class NativeUiDeviceTest {
     @Rule public ActivityTestRule<MainActivity> activity = new ActivityTestRule<>(MainActivity.class);
 
+    @Test public void localWakeRequiresProvisioningAndExplicitConsent() throws Exception {
+        org.junit.Assume.assumeTrue(CredentialStore.isEmulator());
+        MainActivity app = activity.getActivity();
+        wakeForUiTest();
+        ready("typeof window.pocketRequest==='function'");
+        settings();
+        clickTextRoute("Voice & wake word");
+        ready("!!document.querySelector('#local-wake')");
+        String box = "document.querySelector('#local-wake')";
+        assertEquals("false", eval(box + ".checked"));
+        if (!WakeWordSettings.provisioned(app)) {
+            assertEquals("true", eval(box + ".disabled"));
+            ready("document.querySelector('#settings-screen').textContent.includes('no local model')");
+            // Leave the disabled state legible in the clean emulator recording.
+            android.os.SystemClock.sleep(2000);
+            eval(box + ".click()");
+            android.os.SystemClock.sleep(2500);
+            assertFalse(WakeWordService.enabled());
+            assertFalse(WakeWordService.isListening());
+            assertEquals("false", eval(box + ".checked"));
+            return;
+        }
+
+        try {
+            android.app.UiAutomation automation = InstrumentationRegistry.getInstrumentation().getUiAutomation();
+            automation.grantRuntimePermission(app.getPackageName(), android.Manifest.permission.RECORD_AUDIO);
+            if (android.os.Build.VERSION.SDK_INT >= 33)
+                automation.grantRuntimePermission(app.getPackageName(), android.Manifest.permission.POST_NOTIFICATIONS);
+            ready("!" + box + ".disabled");
+            eval(box + ".click()");
+            clickConsent("Cancel");
+            assertFalse(WakeWordService.enabled());
+            assertEquals("false", eval(box + ".checked"));
+            eval(box + ".click()");
+            clickConsent("Sound only");
+            long deadline = android.os.SystemClock.elapsedRealtime() + 45_000;
+            while (!WakeWordService.isListening() && android.os.SystemClock.elapsedRealtime() < deadline)
+                android.os.SystemClock.sleep(100);
+            ready(box + ".checked && " + box + ".closest('label').textContent.includes('Listening on this phone')");
+            assertTrue(WakeWordService.isListening());
+            InstrumentationRegistry.getInstrumentation().runOnMainSync(JarvisWakeLifecycleDeviceTest.fixtureMatch());
+            ready(box + ".closest('label').textContent.includes('Hey Jarvis detected')");
+            android.os.SystemClock.sleep(1200);
+            assertFalse(VoiceListeningService.isActive());
+            assertFalse(SubscriptionVoiceService.isActive());
+            assertFalse(AgentService.isRunning());
+            eval(box + ".click()");
+            ready("!" + box + ".checked");
+            assertFalse(WakeWordService.isListening());
+            if (app.getPackageName().endsWith(".uipreview")
+                    && "scripted".equals(new CredentialStore(app).get().optString("authMode"))
+                    && !app.getSharedPreferences("groq-voice-credentials", 0).contains("secret"))
+                automaticWakeReply(app, box);
+        } finally {
+            InstrumentationRegistry.getInstrumentation().runOnMainSync(() -> WakeWordService.disableImmediately(app));
+        }
+    }
+
+    // Private fixture run: keep the real model, release barrier, UI, runtime and notification.
+    // Replace only post-wake STT and the phone speech engine in the test process.
+    private void automaticWakeReply(MainActivity app, String box) throws Exception {
+        android.app.Instrumentation inst = InstrumentationRegistry.getInstrumentation();
+        android.content.SharedPreferences ui = app.getSharedPreferences("pocket-ui", 0);
+        String old = ui.getString("voiceEngine", null);
+        WakeHandoffDeviceTest.Offline test = new WakeHandoffDeviceTest.Offline(app);
+        try {
+            select("Speech recognition", "groq");
+            ready("document.querySelector('#groq-key')!==null && !" + box + ".disabled");
+            new VoiceCredentialStore(app, "groq").save("offline-placeholder");
+            eval(box + ".click()");
+            clickConsent("Start voice");
+            WakeHandoffDeviceTest.waitUntil(() -> WakeWordService.isListening() && AgentService.isRunning());
+            ready(box + ".closest('label').textContent.includes('Auto voice armed')");
+            java.lang.reflect.Field instance = WakeWordService.class.getDeclaredField("running");
+            java.lang.reflect.Field factory = WakeWordService.class.getDeclaredField("dictation");
+            instance.setAccessible(true);
+            factory.setAccessible(true);
+            java.util.function.BiFunction<android.content.Context, WakeTurn, WakeDictation> offline = test::create;
+            factory.set(instance.get(null), offline);
+            Runnable match = JarvisWakeLifecycleDeviceTest.fixtureMatch();
+            inst.runOnMainSync(() -> { match.run(); match.run(); });
+            WakeHandoffDeviceTest.waitUntil(() -> test.recognition != null);
+            assertTrue(WakeWordService.busy());
+            ready(box + ".closest('label').textContent.includes('Listening · Groq')");
+            test.assertReply(inst);
+            WakeHandoffDeviceTest.waitUntil(WakeWordService::isListening);
+            ready(box + ".closest('label').textContent.includes('Auto voice armed')");
+            inst.runOnMainSync(match);
+            assertEquals(1, test.captures.get());
+
+            // Second real detector + simulated speech turn with the Activity no
+            // longer foreground. This is not a locked-screen or actual provider test.
+            WakeHandoffDeviceTest.Offline second = new WakeHandoffDeviceTest.Offline(app);
+            java.util.function.BiFunction<android.content.Context, WakeTurn, WakeDictation> next = second::create;
+            factory.set(instance.get(null), next);
+            inst.runOnMainSync(() -> assertTrue(app.moveTaskToBack(true)));
+            WakeHandoffDeviceTest.waitUntil(() -> !app.hasWindowFocus() && WakeWordService.isListening());
+            Runnable backgroundMatch = JarvisWakeLifecycleDeviceTest.fixtureMatch();
+            inst.runOnMainSync(backgroundMatch);
+            second.assertReply(inst);
+            WakeHandoffDeviceTest.waitUntil(WakeWordService::isListening);
+            assertFalse(app.hasWindowFocus());
+
+            WakeHandoffDeviceTest.Offline silence = new WakeHandoffDeviceTest.Offline(app);
+            java.util.function.BiFunction<android.content.Context, WakeTurn, WakeDictation> empty = silence::create;
+            factory.set(instance.get(null), empty);
+            inst.runOnMainSync(JarvisWakeLifecycleDeviceTest.fixtureMatch());
+            WakeHandoffDeviceTest.waitUntil(() -> silence.recognition != null);
+            inst.runOnMainSync(() -> silence.recognition.transcript(""));
+            WakeHandoffDeviceTest.waitUntil(WakeWordService::isListening);
+            assertEquals(0, silence.submissions.get());
+            assertEquals(0, silence.replies.get());
+        } finally {
+            inst.runOnMainSync(() -> WakeWordService.disableImmediately(app));
+            app.stopService(new android.content.Intent(app, AgentService.class));
+            WakeHandoffDeviceTest.waitUntil(() -> !AgentService.isRunning());
+            app.getSharedPreferences("groq-voice-credentials", 0).edit().remove("secret").commit();
+            ui.edit().putString("voiceEngine", old).commit();
+        }
+    }
+
+    private void clickConsent(String label) {
+        android.app.UiAutomation automation = InstrumentationRegistry.getInstrumentation().getUiAutomation();
+        long deadline = android.os.SystemClock.elapsedRealtime() + 5000;
+        while (android.os.SystemClock.elapsedRealtime() < deadline) {
+            android.view.accessibility.AccessibilityNodeInfo root = automation.getRootInActiveWindow();
+            if (root != null) for (android.view.accessibility.AccessibilityNodeInfo item : root.findAccessibilityNodeInfosByText(label)) {
+                if (label.equalsIgnoreCase(String.valueOf(item.getText())) && item.isClickable()
+                        && item.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK)) {
+                    InstrumentationRegistry.getInstrumentation().waitForIdleSync();
+                    return;
+                }
+            }
+            android.os.SystemClock.sleep(100);
+        }
+        fail("Missing consent button: " + label);
+    }
+
     @Test public void webSettingsReuseSavedProviderProfilesWithoutRetestingUnchangedKeys() throws Exception {
         org.junit.Assume.assumeTrue(CredentialStore.isEmulator());wakeForUiTest();ready("typeof window.pocketRequest==='function'");
         MainActivity app=activity.getActivity();android.content.SharedPreferences secrets=app.getSharedPreferences("provider-secrets",0);String original=secrets.getString("encrypted",null);CredentialStore store=new CredentialStore(app);

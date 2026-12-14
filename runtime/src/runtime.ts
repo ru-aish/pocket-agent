@@ -34,6 +34,8 @@ const durableTail=(messages:any[],maxBytes:number)=>{
   }
   return system?[system,...kept]:kept;
 };
+// Display only. The separate wakeOrigin flag survives checkpoints and the Android archive.
+const WAKE_PREFIX='[Hands-free · unverified speech] ';
 const textMessages=(messages:any[],sanitize=(text:string)=>text)=>messages.filter(m=>m.role==='user'||m.role==='assistant').map((m,i)=>({id:`${m.timestamp}-${i}`,role:m.role,...(m.inputSource?{inputSource:m.inputSource}:{}),text:messageText(m)||(m.stopReason==='error'?`Request failed: ${sanitize(m.errorMessage??'Provider request failed')}`:''),timestamp:m.timestamp,...(m.stopReason?{stopReason:m.stopReason}:{}),...(m.errorMessage?{error:sanitize(m.errorMessage)}:{})})).filter(m=>m.text);
 const normalizeMode=(mode:string)=>mode==='api-key'?'openai':mode==='codex-relay'||mode==='codexRelay'?'codex':mode;
 
@@ -69,6 +71,14 @@ export class PocketRuntime {
   private totalStarts=0;
   private deliveryTransaction=false;
   private speakingTurn:string|null=null;
+  // Voice wake is a cue, not authentication. Never hydrate tools (including
+  // refreshed MCP tools) while handling one of these turns.
+  private wakeReply=false;
+  // Set only for the current, individually confirmed manual voice submission.
+  // A consumed speech ID does not cancel or collect the independent worker.
+  private reviewedVoice=false;
+  get inReviewedVoiceTurn():boolean { return this.reviewedVoice; }
+  private readonly reviewedSessions=new Set<string>();
   private observationPending:string[]=[];
   private observing=false;
   private observerSession?:MobileSession;
@@ -128,9 +138,9 @@ export class PocketRuntime {
     if(this.config.mode==='codex-account')delete this.config.endpoint;
     this.context={cwd:'.',model:modelFor(this.config,this.credentials),modelRegistry:{}};
     const savedInbox=Array.isArray(saved.inbox)?saved.inbox:[];
-    this.inbox=freshMainRequested?[]:savedInbox;
+    this.inbox=freshMainRequested?[]:savedInbox.filter((item:any)=>!item?.wakeOrigin&&!item?.reviewedVoice);
     this.delivered=new Set(saved.delivered??[]);this.mainTurns=freshMainRequested?0:(saved.mainTurns??0);
-    this.mainInterrupted=freshMainRequested?false:Boolean(saved.busy);
+    this.mainInterrupted=freshMainRequested?false:Boolean(saved.busy||saved.mainInterrupted);
     this.mainPaused=freshMainRequested?false:Boolean(saved.mainPaused);
     this.totalStarts=saved.totalStarts??0;
     this.observationPending=freshMainRequested?[]:(Array.isArray(saved.observationPending)?saved.observationPending.filter((x:any)=>typeof x==='string').slice(0,6):[]);
@@ -227,6 +237,7 @@ export class PocketRuntime {
     return pending;
   }
   private configureSessionTools(session:MobileSession,parent?:any):void {
+    if(session.owner==='main'&&this.wakeReply){session.agent.state.tools=[];return;}
     const grant=parent?.requestedConfig.tools??parent?.definition.tools;
     const remote=(!grant||this.mcp.toolNames.some(name=>grant.includes(name)))?this.mcp.tools.filter(tool=>!grant||grant.includes(tool.name)):[];
     session.agent.state.tools=[...autonomyTools(this,session.owner,grant).filter(tool=>tool.name!=='notify_user'||this.autonomyOwner(session.owner).startsWith('auto:')),...nativeTools(this,session.owner,grant),...memoryTools(this,session.owner,grant),...(!grant||grant.includes('send_message')?[sendMessageTool(this,session.owner)]:[]),...(!grant||grant.includes('request_voice_conversation')?[requestVoiceConversationTool(this,session.owner)]:[]),...(!grant||grant.includes('subagent')?[subagentTool(this,parent)]:[]),...remote];
@@ -260,12 +271,27 @@ export class PocketRuntime {
     const reasoning=normalizeReasoningEffort(parent?.requestedConfig?.thinking??this.config.reasoningEffort);
     const session=new MobileSession(owner,this.config,this.credentials,[],restored,systemPrompt,selectedModel,reasoning,supportedReasoning);
     this.configureSessionTools(session,parent);
+    if(owner==='main')session.agent.transformContext=async messages=>{
+      // Keep wake conversations in the visible chat without replaying either
+      // side as instructions to a later tool-capable turn, even after reopening.
+      return messages.flatMap((message:any)=>{
+        if(message.wakeOrigin!==true)return [message];
+        if(!this.wakeReply)return [];
+        if(message.role!=='user')return [message];
+        const text=messageText(message);
+        return [{...message,content:[{type:'text',text:text.startsWith(WAKE_PREFIX)?text.slice(WAKE_PREFIX.length):text}]}];
+      });
+    };
     session.subscribe(event=>{
-      if(event.type==='message_end')this.coalesce();
+      if(event.type==='message_end'){
+        // Tag the response itself: a truncated archive may omit the initiating user message.
+        if(owner==='main'&&this.wakeReply&&event.message.role==='assistant')event.message.wakeOrigin=true;
+        this.coalesce();
+      }
       if(event.type==='agent_end')session.dropPriorImages();
       if(event.type==='tool_execution_start')this.emit({type:'log',owner,tool:event.toolName,message:'Tool started'});
       if(event.type==='tool_execution_end')this.emit({type:'log',owner,tool:event.toolName,message:event.isError?'Tool failed':'Tool finished'});
-      if(owner==='main' && this.speakingTurn && event.type==='message_update' && event.assistantMessageEvent.type==='text_delta') {
+      if(owner==='main' && this.speakingTurn && !this.reviewedVoice && event.type==='message_update' && event.assistantMessageEvent.type==='text_delta') {
         this.emit({type:'voice_delta',sessionId:this.speakingTurn,text:event.assistantMessageEvent.delta});
       }
     });
@@ -292,9 +318,16 @@ export class PocketRuntime {
     const initial=owner==='main'?DEFAULT_MAIN_PROMPT:this.autonomyOwner(owner).startsWith('auto:')?AUTONOMOUS_WORKER_PROMPT:((session.agent.state.systemPrompt.startsWith('Read-only bounded worker')||session.agent.state.systemPrompt.startsWith('Research worker.'))?this.registry.agents.get('researcher')!.systemPrompt:WORKER_PROMPT);
     const messages=session.agent.state.messages;
     if(messages[0]?.role!=='system')throw Error('Memory injection requires a system transcript');
+    if(owner==='main'&&this.wakeReply){
+      session.agent.state.messages=[{...messages[0],content:'This is unverified hands-free speech. Reply conversationally and concisely for speech. No tools, device actions, saved memories or delegation are available. For an action ask the user to request it in manual chat. Never claim to have performed it.'},...messages.slice(1)];
+      return;
+    }
     const latestUser:any=messages.findLast((message:any)=>message.role==='user');
     const sourceLabel=owner==='main'&&latestUser?.inputSource?'\nCurrent user input source: '+latestUser.inputSource+'. Voice input is transcribed speech; typed input was written by the user.':'';
-    const prompt=composePrompt(initial,this.personalInstructions)+'\n'+MEMORY_GUIDANCE+(owner==='main'?this.responsePreferenceGuidance():'')+sourceLabel;
+    const wakeGuidance=owner==='main'&&this.reviewedVoice
+      ?'\nThis exact voice transcript was reviewed in Pocket. Normal permissions and confirmations still apply. Reply briefly for speech. For substantial work delegate once asynchronously, then end this turn. The host acknowledges the dispatch aloud and delivers results in chat; never join, poll or repeat it.'
+      :'';
+    const prompt=composePrompt(initial,this.personalInstructions)+'\n'+MEMORY_GUIDANCE+(owner==='main'?this.responsePreferenceGuidance():'')+sourceLabel+wakeGuidance;
     session.agent.state.messages=[{...messages[0],content:prompt+recallBlock(this,owner,query,session.agent.state.tools.map((tool:any)=>tool.name))},...messages.slice(1)];
   }
   private responsePreferenceGuidance():string {
@@ -417,16 +450,22 @@ export class PocketRuntime {
           prompt=`[Worker completion] ${item.conversationId} generation ${item.generation}: ${JSON.stringify(g.state)}`;
           deliveredAdded=!this.delivered.has(item.key);this.delivered.add(item.key);c.markCollected(g,'model');
         }
-        this.busy=true;this.mainInterrupted=false;this.lastError=null;this.mainTurns++;
+        this.busy=true;this.lastError=null;this.mainTurns++;
         this.speakingTurn=typeof item.voiceSessionId==='string'&&/^[a-f0-9-]{36}$/.test(item.voiceSessionId)?item.voiceSessionId:null;
-        this.main.agent.state.messages=[...this.main.messages,{role:'user',content:[{type:'text',text:prompt}],timestamp:Date.now(),...(item.type==='user'?{inputSource:item.inputSource==='voice'?'voice':'typed'}:{})}];
+        this.main.agent.state.messages=[...this.main.messages,{role:'user',content:[{type:'text',text:item.wakeOrigin===true?WAKE_PREFIX+prompt:prompt}],timestamp:Date.now(),...(item.wakeOrigin===true?{wakeOrigin:true}:{}),...(item.type==='user'?{inputSource:item.inputSource==='voice'?'voice':'typed'}:{})}];
+        this.wakeReply=item.wakeOrigin===true;
+        this.reviewedVoice=item.reviewedVoice===true&&!this.wakeReply;
+        if(this.wakeReply)this.configureSessionTools(this.main);
         this.injectMemory(this.main,'main',prompt);
         // Never begin inference until queue removal, transcript delivery and the exact
         // completion receipt are durably committed together.
         if(!this.save()) {
           this.main.agent.state.messages=previousMessages;
           this.mainTurns=previousTurns;this.mainInterrupted=previousInterrupted;this.speakingTurn=previousSpeaking;
-          this.busy=false;this.inbox.unshift(item);
+          this.busy=false;
+          // A failed one-shot voice submission is not a durable retry request.
+          if(item.wakeOrigin===true||this.reviewedVoice)this.emit({type:'voice_error',sessionId:item.voiceSessionId,error:'Could not save this voice request'});
+          else this.inbox.unshift(item);
           if(deliveredAdded)this.delivered.delete(item.key);
           if(completion)(completion.g.receipts as any).model=receiptBefore;
           this.deliveryTransaction=false;
@@ -434,21 +473,41 @@ export class PocketRuntime {
           break;
         }
         this.deliveryTransaction=false;
-        this.publish();const pending=this.main.continue();
+        this.publish();
         try {
-          await pending;
+          await this.main.continue();
           const last=this.main.messages.at(-1);
           if(last?.role==='assistant'&&last.stopReason==='error')this.reportError(last.errorMessage??'Provider request failed');
-          else if(item.type==='user'&&typeof item.text==='string')this.queueObservation(item.text);
+          else {
+            // Suppress speculative preambles and intermediate tool text. A short
+            // non-delegated request still speaks the normal final Pi answer.
+            if(this.reviewedVoice&&this.speakingTurn&&last?.role==='assistant'&&last.stopReason==='stop')
+              this.emit({type:'voice_delta',sessionId:this.speakingTurn,text:messageText(last)});
+            if(!this.wakeReply&&item.type==='user'&&typeof item.text==='string')this.queueObservation(item.text);
+          }
         }catch(e){this.reportError(e);}
         finally {
-          if(this.speakingTurn)this.emit({type:'voice_end',sessionId:this.speakingTurn});
+          const sessionId=this.speakingTurn;
+          const handedOff=this.reviewedVoice&&this.main.didHandOff;
           this.speakingTurn=null;
-          this.busy=false;this.dropPriorImages('main');this.releaseScreen('main');this.save();this.publish();void this.observePending();
+          this.restoreToolsAfterWake();
+          this.busy=false;this.dropPriorImages('main');this.releaseScreen('main');this.save();this.publish();
+          // Only report speech completion after Pi's finishTurn has actually
+          // relinquished main. A new wake can arrive from the end callback.
+          if(sessionId&&handedOff)
+            this.emit({type:'voice_delta',sessionId,text:"I’ve handed the task to a worker. I’ll post the result in chat."});
+          if(sessionId)this.emit({type:'voice_end',sessionId});
+          void this.observePending();
         }
       }
     } catch(e){this.reportError(e);}
-    finally {this.deliveryTransaction=false;this.pumping=false;this.publish();}
+    finally {this.restoreToolsAfterWake();this.deliveryTransaction=false;this.pumping=false;this.publish();}
+  }
+  private restoreToolsAfterWake():void {
+    this.reviewedVoice=false;
+    if(!this.wakeReply)return;
+    this.wakeReply=false;
+    this.configureSessionTools(this.main);
   }
   private devTools?:any[];
   debugToolList():any[] {
@@ -557,6 +616,18 @@ export class PocketRuntime {
       } else if(cmd.action==='prepare_shutdown') {
         void this.prepareShutdown();
       } else if(cmd.action==='send') {
+        // Native review sends the same voice command as manual chat, pinned to
+        // the reviewed thread. Never upgrade an unverified request via a flag.
+        const reviewedVoice=cmd.reviewedWakeThread!==undefined;
+        if(reviewedVoice&&(cmd.wakeOrigin!==undefined||cmd.reviewedWakeThread!==this.mainThreadId||
+            this.reviewedSessions.has(cmd.voiceSessionId)))
+          throw Error('Voice review is no longer valid for this chat');
+        const oneShot=cmd.wakeOrigin===true||reviewedVoice;
+        if(oneShot&&(this.mainPaused||this.mainInterrupted))
+          return JSON.stringify({ok:false,code:'wake_paused',error:'Send a message in chat to resume Pocket'});
+        if(oneShot&&(cmd.inputSource!=='voice'||cmd.conversationId||this.busy||this.inbox.length||this.stoppingAll
+            ||typeof cmd.voiceSessionId!=='string'||!/^[a-f0-9-]{36}$/.test(cmd.voiceSessionId)))
+          throw Error('Pocket is already working or paused; continue in chat');
         this.titleRequest?.abort();
         if(typeof cmd.text!=='string'||!cmd.text.trim()||cmd.text.length>50000)throw new Error('Message must contain 1..50000 characters');
         if(cmd.inputSource!==undefined&&!['typed','voice'].includes(cmd.inputSource))throw Error('Input source must be typed or voice');
@@ -564,15 +635,23 @@ export class PocketRuntime {
         if(!cmd.conversationId&&this.main.full())throw new Error('Main conversation is at the mobile context limit; history and pending results were retained');
         if(cmd.conversationId) void this.sendWorker(cmd.conversationId,cmd.text).catch(this.reportError);
         else {
-          const previousPaused=this.mainPaused;
+          const previousPaused=this.mainPaused,previousInterrupted=this.mainInterrupted;
+          // Only a newly accepted manual request can acknowledge an interruption.
+          // Draining old queued messages or worker completions is not consent.
           this.mainPaused=false;
+          if(!oneShot)this.mainInterrupted=false;
           const voiceSessionId=typeof cmd.voiceSessionId==='string'&&/^[a-f0-9-]{36}$/.test(cmd.voiceSessionId)?cmd.voiceSessionId:undefined;
-          const queued={type:'user',text:cmd.text,inputSource:cmd.inputSource??'typed',...(voiceSessionId?{voiceSessionId}:{})};
+          const queued={type:'user',text:cmd.text,inputSource:cmd.inputSource??'typed',...(voiceSessionId?{voiceSessionId}:{}),
+            ...(cmd.wakeOrigin===true?{wakeOrigin:true}:reviewedVoice?{reviewedVoice:true}:{})};
           this.inbox.push(queued);
           if(!this.save()) {
             if(this.inbox.at(-1)===queued)this.inbox.pop();
-            this.mainPaused=previousPaused;
+            this.mainPaused=previousPaused;this.mainInterrupted=previousInterrupted;
             throw new Error('Could not durably queue the message');
+          }
+          if(reviewedVoice) {
+            this.reviewedSessions.add(cmd.voiceSessionId);
+            if(this.reviewedSessions.size>64)this.reviewedSessions.delete(this.reviewedSessions.values().next().value!);
           }
           queueMicrotask(()=>void this.pump());
         }
@@ -695,7 +774,10 @@ export class PocketRuntime {
           const archived=this.call('history.resume_main',{threadId:cmd.threadId});
           if(!Array.isArray(archived?.messages)||!archived.messages.length)throw new Error('Saved conversation is unavailable');
           const model=modelFor(this.config,this.credentials);
-          const restored=archived.messages.map((message:{role:string,text:string,timestamp:number})=>message.role==='user'?{role:'user',content:message.text,timestamp:message.timestamp}:{role:'assistant',content:[{type:'text',text:message.text}],api:model.api,provider:model.provider,model:model.id,stopReason:'stop',timestamp:message.timestamp,usage:{input:0,output:0,cacheRead:0,cacheWrite:0,totalTokens:0,cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}}});
+          const restored=archived.messages.map((message:{role:string,text:string,timestamp:number,wakeOrigin?:boolean})=>{
+            const origin=message.wakeOrigin===true?{wakeOrigin:true}:{};
+            return message.role==='user'?{role:'user',content:message.text,timestamp:message.timestamp,...origin}:{role:'assistant',content:[{type:'text',text:message.text}],api:model.api,provider:model.provider,model:model.id,stopReason:'stop',timestamp:message.timestamp,...origin,usage:{input:0,output:0,cacheRead:0,cacheWrite:0,totalTokens:0,cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}}};
+          });
           this.deliveryTransaction=true;
           try{if(!this.save())throw new Error('Unable to save the current chat');this.inbox=[];this.main.dispose();this.mainThreadId=cmd.threadId;this.main=this.createSession('main',undefined,restored);this.mainPaused=false;this.mainInterrupted=false;this.mainTurns=restored.filter((message:{role:string})=>message.role==='user').length;this.lastError=null;this.observationPending=[];}finally{this.deliveryTransaction=false;}
           for(const conversation of this.runtime.listConversations()){const generation=conversation.generations.at(-1)!;if(!conversation.parentConversationId&&generation.status.kind==='done'&&this.runtime.isModelSubscribed({conversationId:conversation.conversationId,generation:generation.generation})&&!generation.receipts.model)this.enqueueCompletion(conversation.conversationId,generation.generation);}
@@ -735,6 +817,9 @@ export class PocketRuntime {
     this.save();this.publish();
   }
   startTasks(tasks:any[],options:any):any {
+    const voiceDispatch=this.reviewedVoice&&options?.initiatedBy==='model'&&!options?.caller;
+    if(voiceDispatch&&(!this.speakingTurn||this.main.didHandOff||tasks.length!==1))
+      throw Error('One background handoff per confirmed voice request; end this turn');
     if(this.totalStarts+tasks.length>1000)throw new Error('Mobile lifetime task budget reached (1000); retained work was preserved');
     for(const task of tasks) {
       if(task.kind==='resume'&&this.runtime.conversation(task.subagentId).generations.length>=20)throw new Error('Worker generation budget reached (20); history was retained');
@@ -744,6 +829,8 @@ export class PocketRuntime {
     const parent=options?.caller?.conversation?.conversationId;
     const thread=typeof parent==='string'?this.workerMainThreads.get(parent)??this.mainThreadId:this.mainThreadId;
     result.starts.forEach((start:{ok:boolean;conversationId?:string},index:number)=>{if(start.ok&&start.conversationId&&(tasks[index]?.kind==='spawn'||!this.workerMainThreads.has(start.conversationId)))this.workerMainThreads.set(start.conversationId,thread);});
+    if(voiceDispatch&&result.starts.some(start=>start.ok&&start.conversationId))
+      this.main.finishAfterHandoff();
     return result;
   }
   async steer(id:string,text:string,caller?:any,initiatedBy:any='model'):Promise<any> {
@@ -782,6 +869,12 @@ export class PocketRuntime {
     let clean=false,persisted=false;
     try {
       if(this.pendingSave){clearTimeout(this.pendingSave);this.pendingSave=undefined;}
+      // Service teardown shares Stop all's cancellation path, but closing an
+      // already idle owner is not a user pause. Keep the conservative checkpoint
+      // until the drain succeeds; never undo an existing stop or interrupted job.
+      const idle=!this.mainPaused&&!this.mainInterrupted&&!this.stoppingAll&&!this.inbox.length
+        &&!this.busy&&!this.observing&&!this.pumping&&!this.deliveryTransaction
+        &&!this.runtime.listConversations().some(c=>c.currentGeneration||c.isStopping);
       persisted=await this.stopAll();
       const deadline=Date.now()+1400;
       while(Date.now()<deadline) {
@@ -792,6 +885,7 @@ export class PocketRuntime {
       if(this.observerSession){try{this.observerSession.abort();}catch{}try{this.observerSession.dispose();}catch{}this.observerSession=undefined;}
       for(const session of this.sessions.values())try{session.dispose();}catch{}
       try{this.main.dispose();}catch{}
+      if(idle&&clean&&persisted&&!this.inbox.length)this.mainPaused=false;
       persisted=this.save()&&persisted;
       await this.mcp.close();
     } catch(e) {this.reportError(e);}
@@ -847,7 +941,7 @@ export class PocketRuntime {
       // Queued workers may not have a session yet, but their first checkpoint must already own a unique archive scope.
       for(const worker of workers)if(!this.workerHistoryOwners.has(worker.conversationId))
         this.workerHistoryOwners.set(worker.conversationId,worker.conversationId+'@'+randomUUID());
-      let state:any={version:1,mainThreadId:this.mainThreadId,workerHistoryOwners:Object.fromEntries(this.workerHistoryOwners),workerMainThreads:Object.fromEntries(this.workerMainThreads),config:this.config,providerRevision:this.credentials.providerRevision,busy:this.busy,lastError:this.lastError,mainPaused:this.mainPaused,totalStarts:this.totalStarts,personalInstructions:this.personalInstructions,mainMessages:stripImages(this.main.messages),workers,workerMessages,workerReasoningProofs:Object.fromEntries(this.workerReasoningProofs),inbox:this.inbox,delivered:[...this.delivered],mainTurns:this.mainTurns,observationPending:this.observationPending};
+      let state:any={version:1,mainThreadId:this.mainThreadId,workerHistoryOwners:Object.fromEntries(this.workerHistoryOwners),workerMainThreads:Object.fromEntries(this.workerMainThreads),config:this.config,providerRevision:this.credentials.providerRevision,busy:this.busy,lastError:this.lastError,mainPaused:this.mainPaused,mainInterrupted:this.mainInterrupted,totalStarts:this.totalStarts,personalInstructions:this.personalInstructions,mainMessages:stripImages(this.main.messages),workers,workerMessages,workerReasoningProofs:Object.fromEntries(this.workerReasoningProofs),inbox:this.inbox,delivered:[...this.delivered],mainTurns:this.mainTurns,observationPending:this.observationPending};
       let serialized=this.redactCheckpoint(state);
       if(utf8Bytes(serialized)>MAX_DURABLE_CHECKPOINT_BYTES) {
         const compactWorkers:any={};

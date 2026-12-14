@@ -771,6 +771,7 @@ final class SubscriptionWebRtcTransport implements AutoCloseable {
         failureEpoch.set(-1);
         worker.post(() -> {
             disposeSession();
+            main.post(() -> WakeWordService.resumeAfter(this));
             client.dispatcher().executorService().shutdown();
             client.connectionPool().evictAll();
             workerThread.quitSafely();

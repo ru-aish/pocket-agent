@@ -23,12 +23,11 @@ import org.junit.runner.RunWith;
 import static org.junit.Assert.*;
 
 /**
- * Optional emulator-only detector-plus-Deepgram-transport smoke test (not a full
- * service handoff test). Requires a configured key in that emulator's app storage.
+ * Optional emulator-only Deepgram transport smoke test, independent of local wake. Requires a configured key in that emulator's app storage.
  * The key is used in-process and is never printed or exported.
  */
 @RunWith(AndroidJUnit4.class)
-public final class JarvisDeepgramTransportSmokeDeviceTest {
+public final class DeepgramTransportSmokeDeviceTest {
     private static byte[] readFixture(InputStream input) throws java.io.IOException {
         ByteArrayOutputStream output = new ByteArrayOutputStream();
         byte[] buffer = new byte[8192];
@@ -36,32 +35,18 @@ public final class JarvisDeepgramTransportSmokeDeviceTest {
         return output.toByteArray();
     }
 
-    @Test public void wakeDetectorAndLiveFluxTransportProduceConfirmedTranscript() throws Exception {
+    @Test public void liveFluxTransportProducesConfirmedTranscript() throws Exception {
+        Assume.assumeTrue("Use an isolated emulator with explicit -e liveDeepgram true",
+            CredentialStore.isEmulator() && "true".equals(InstrumentationRegistry.getArguments().getString("liveDeepgram")));
         Context target = InstrumentationRegistry.getInstrumentation().getTargetContext();
         String credential = new VoiceCredentialStore(target).read();
         Assume.assumeTrue("Requires a configured Deepgram voice key", !credential.isEmpty());
 
-        byte[] wakeAudio;
         byte[] queryAudio;
         Context fixture = InstrumentationRegistry.getInstrumentation().getContext();
-        try (InputStream input = fixture.getAssets().open("hey_jarvis.pcm")) {
-            wakeAudio = readFixture(input);
-        }
         try (InputStream input = fixture.getAssets().open("followup_query.pcm")) {
             queryAudio = readFixture(input);
         }
-
-        float peak = 0;
-        try (JarvisDetector detector = new JarvisDetector(target)) {
-            for (int i=0;i<16;i++) detector.process(new short[1280]);
-            for (int i=0;i+2559<wakeAudio.length;i+=2560) {
-                short[] pcm=new short[1280];
-                for(int j=0;j<1280;j++) pcm[j]=(short)(((wakeAudio[i+2*j+1]&255)<<8)|
-                    (wakeAudio[i+2*j]&255));
-                peak=Math.max(peak,detector.process(pcm));
-            }
-        }
-        assertTrue("Model must wake before Deepgram is activated",peak>=0.75f);
 
         CountDownLatch done=new CountDownLatch(1);
         AtomicReference<String> finalTranscript=new AtomicReference<>();
@@ -119,7 +104,7 @@ public final class JarvisDeepgramTransportSmokeDeviceTest {
             String transcript=finalTranscript.get();
             assertNotNull("No Flux-confirmed text",transcript);
             assertFalse(transcript.trim().isEmpty());
-            System.out.println("JARVIS_E2E: localWake="+peak+" DeepgramFinalTranscript="+transcript);
+            System.out.println("Deepgram fixture transcript confirmed");
         } finally {
             if(socketHolder[0]!=null)socketHolder[0].close(1000,"test complete");
             client.dispatcher().executorService().shutdown();

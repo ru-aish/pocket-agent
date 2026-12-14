@@ -18,12 +18,16 @@ on:
       - 'app/src/main/java/dev/pocket/agent/HybridTranscriptArbiter.java'
       - 'app/src/main/java/dev/pocket/agent/VoiceSttSettings.java'
       - 'app/src/main/java/dev/pocket/agent/JarvisDetector.java'
-      - 'app/src/main/java/dev/pocket/agent/JarvisProfile.java'
+      - 'app/src/main/java/dev/pocket/agent/Rs1*.java'
+      - 'app/src/main/java/dev/pocket/agent/GroqSpeechInput.java'
+      - 'app/src/main/java/dev/pocket/agent/SubscriptionVoiceService.java'
+      - 'app/src/main/java/dev/pocket/agent/SubscriptionVoiceTransport.java'
+      - 'app/src/main/java/dev/pocket/agent/SubscriptionWebRtcTransport.java'
+      - 'app/src/main/java/dev/pocket/agent/PocketVoiceSession.java'
       - 'app/src/main/java/dev/pocket/agent/WakeWordService.java'
       - 'app/src/main/java/dev/pocket/agent/WakeAcknowledgementSound.java'
       - 'app/src/main/java/dev/pocket/agent/WakeWordSettings.java'
       - 'app/src/main/java/dev/pocket/agent/MainActivity.java'
-      - 'app/src/main/java/dev/pocket/agent/JarvisEnrollmentActivity.java'
       - 'app/src/androidTest/java/dev/pocket/agent/WakeWordSettingsDeviceTest.java'
       - 'app/src/androidTest/java/dev/pocket/agent/JarvisDetectorDeviceTest.java'
       - 'app/src/androidTest/java/dev/pocket/agent/JarvisWakeLifecycleDeviceTest.java'
@@ -31,7 +35,6 @@ on:
       - 'app/src/androidTest/assets/**'
       - 'app/src/main/AndroidManifest.xml'
       - 'app/proguard-rules.pro'
-      - 'app/src/main/assets/wakeword/**'
       - 'app/src/main/res/raw/jarvis_ack.wav'
       - 'app/build.gradle.kts'
       - 'app/src/androidTest/java/dev/pocket/agent/InstantVoiceCaptureDeviceTest.java'
@@ -73,7 +76,7 @@ jobs:
       - name: Allow hardware-assisted emulator execution
         if: github.event_name != 'workflow_dispatch' || inputs.live_only != true
         run: sudo chmod 666 /dev/kvm
-      - name: Test local Jarvis inference and delayed Deepgram microphone capture
+      - name: Test Jarvis policy and missing-pack safety plus separate explicit voice capture
         if: github.event_name != 'workflow_dispatch' || inputs.live_only != true
         uses: reactivecircus/android-emulator-runner@v2
         with:

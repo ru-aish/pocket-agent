@@ -21,7 +21,6 @@ import android.speech.RecognizerIntent;
 import android.speech.SpeechRecognizer;
 import java.io.IOException;
 import java.io.OutputStream;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashSet;
@@ -45,7 +44,6 @@ final class AndroidShortSpeechRecognizer implements AutoCloseable, DeepgramVoice
         void onError();
     }
 
-    private static final int MAX_PREROLL_BYTES = 32000;
     private static final int MAX_BIASING_STRINGS = 128;
     private final Context context;
     private final Callback callback;
@@ -53,12 +51,10 @@ final class AndroidShortSpeechRecognizer implements AutoCloseable, DeepgramVoice
     private final ThreadPoolExecutor writer;
     private final ExecutorService biasLoader;
     private final Object biasLock = new Object();
-    private final ArrayDeque<byte[]> preroll = new ArrayDeque<>();
     private ArrayList<String> cachedBiases = new ArrayList<>();
     private boolean biasPermissionGranted;
     private boolean biasCacheReady;
     private boolean biasRefreshInFlight;
-    private int prerollBytes;
     private long generation;
     private volatile boolean active;
     private volatile OutputStream pcmOutput;
@@ -66,7 +62,14 @@ final class AndroidShortSpeechRecognizer implements AutoCloseable, DeepgramVoice
     private ParcelFileDescriptor writePipe;
     private SpeechRecognizer recognizer;
 
+    private final boolean allowPersonalHints;
+
     AndroidShortSpeechRecognizer(Context context, Callback callback) {
+        this(context, callback, true);
+    }
+
+    AndroidShortSpeechRecognizer(Context context, Callback callback, boolean allowPersonalHints) {
+        this.allowPersonalHints = allowPersonalHints;
         this.context = context.getApplicationContext();
         this.callback = callback;
         writer = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
@@ -85,18 +88,6 @@ final class AndroidShortSpeechRecognizer implements AutoCloseable, DeepgramVoice
 
     static boolean supported(Context context) {
         return Build.VERSION.SDK_INT >= 33 && SpeechRecognizer.isRecognitionAvailable(context);
-    }
-
-    void primePcm(byte[] pcm) {
-        if (pcm == null || pcm.length == 0 || active) return;
-        if (pcm.length > MAX_PREROLL_BYTES - prerollBytes) {
-            preroll.clear();
-            prerollBytes = 0;
-            return;
-        }
-        byte[] copy = Arrays.copyOf(pcm, pcm.length);
-        preroll.addLast(copy);
-        prerollBytes += copy.length;
     }
 
     @TargetApi(Build.VERSION_CODES.TIRAMISU)
@@ -119,7 +110,7 @@ final class AndroidShortSpeechRecognizer implements AutoCloseable, DeepgramVoice
                 .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
                 .putExtra(RecognizerIntent.EXTRA_ENABLE_FORMATTING,
                     RecognizerIntent.FORMATTING_OPTIMIZE_QUALITY)
-                .putExtra(RecognizerIntent.EXTRA_ENABLE_BIASING_DEVICE_CONTEXT, true)
+                .putExtra(RecognizerIntent.EXTRA_ENABLE_BIASING_DEVICE_CONTEXT, allowPersonalHints)
                 .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, readPipe)
                 .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, 16000)
                 .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
@@ -137,11 +128,6 @@ final class AndroidShortSpeechRecognizer implements AutoCloseable, DeepgramVoice
                     }
                     @Override public void onError(int error) { failCycle(cycle); }
                 });
-            while (!preroll.isEmpty()) {
-                byte[] frame = preroll.removeFirst();
-                prerollBytes -= frame.length;
-                enqueue(frame, frame.length, cycle);
-            }
             return true;
         } catch (Exception unavailable) {
             endCycle(false);
@@ -150,6 +136,7 @@ final class AndroidShortSpeechRecognizer implements AutoCloseable, DeepgramVoice
     }
 
     private ArrayList<String> recognitionBiases() {
+        if (!allowPersonalHints) return new ArrayList<>();
         boolean granted = context.checkSelfPermission(Manifest.permission.READ_CONTACTS)
             == PackageManager.PERMISSION_GRANTED;
         boolean startRefresh = false;
@@ -332,8 +319,6 @@ final class AndroidShortSpeechRecognizer implements AutoCloseable, DeepgramVoice
         }
         ++generation;
         endCycle(true);
-        preroll.clear();
-        prerollBytes = 0;
         writer.getQueue().clear();
         writer.shutdownNow();
         biasLoader.shutdownNow();

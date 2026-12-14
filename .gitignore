@@ -5,6 +5,8 @@ local.properties
 artifacts/
 *.jks
 *.keystore
+*.jck
+*.npz
 *.env
 runtime/dist/
 app/src/main/assets/runtime.cjs

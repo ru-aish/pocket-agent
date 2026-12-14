@@ -53,15 +53,23 @@ public final class AgentService extends Service {
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent == null) return START_NOT_STICKY;
         if (ACTION_STOP.equals(intent.getAction())) {
+            if (stopping) return START_NOT_STICKY;
             stopping = true;
             VoiceConversationInvitation.cancel(this, "runtime_stopped");
             AutonomyStore.requestEnabled(this,false,error->Log.w("PocketAgent","Could not persist automation pause",error));
-            if(host!=null)host.dispatch(Json.obj("action","stop_all"));
             WakeWordService.disableImmediately(this);
-            stopService(new Intent(this, WakeWordService.class));
             stopService(new Intent(this, VoiceListeningService.class));
             stopService(new Intent(this, SubscriptionVoiceService.class));
-            stopSelf(); return START_NOT_STICKY;
+            // Tear down audio synchronously, but keep the runtime lease until
+            // even a cold start (possibly awaiting the previous owner) sees Stop.
+            Runnable finish = () -> { if (instance == this) stopSelf(); };
+            main.postDelayed(finish, 15_000);
+            startup.thenCompose(ignored -> host.dispatch(Json.obj("action","stop_all")))
+                .whenComplete((ignored, failure) -> {
+                    main.removeCallbacks(finish);
+                    main.post(finish);
+                });
+            return START_NOT_STICKY;
         }
         if (stopping) return START_NOT_STICKY;
         if (ACTION_START.equals(intent.getAction()) && host != null && host.terminalFailure()) {
@@ -75,7 +83,10 @@ public final class AgentService extends Service {
                 if(host!=null&&host.terminalFailure())startup=host.recover();
                 JSONObject command = new JSONObject(value == null ? "{}" : value);
                 String voiceSessionId = command.optString("voiceSessionId", "");
-                startup.thenCompose(ignored -> host.dispatch(command)).whenComplete((response, failure) -> {
+                startup.thenCompose(ignored -> {
+                    if (stopping) throw new java.util.concurrent.CancellationException();
+                    return host.dispatch(command);
+                }).whenComplete((response, failure) -> {
                     if (failure == null && response != null && response.optBoolean("ok")) return;
                     try {
                         JSONObject event = new JSONObject().put("type", voiceSessionId.isEmpty() ? "error" : "voice_error")
@@ -95,6 +106,61 @@ public final class AgentService extends Service {
         }
         return START_NOT_STICKY;
     }
+    // Re-check the turn on the main looper after asynchronous startup. Stop can
+    // withdraw an unsubmitted utterance; accepted jobs follow normal chat policy.
+    static void submitWake(WakeTurn turn, JSONObject command) {
+        submitWake(turn, command, null);
+    }
+
+    static void submitWake(WakeTurn turn, JSONObject command, Runnable firstAccepted) {
+        AgentService service = instance;
+        if (service == null || service.stopping || service.startup == null) {
+            turn.end("Pocket is not ready. Re-enable Hey Jarvis.");
+            return;
+        }
+        if (!turn.active()) return;
+        // Freeze only a final voice transcript. Never forward a provider-supplied
+        // command, extra fields, or an authorization claim from an Intent.
+        String session = command.optString("voiceSessionId");
+        String text = command.optString("text").trim();
+        if (!"send".equals(command.optString("action")) || !"voice".equals(command.optString("inputSource"))
+                || !session.matches("[a-f0-9-]{36}") || text.isEmpty()) {
+            turn.end("Invalid voice request");
+            return;
+        }
+        // Reserve before async startup: a later live delegation may be ready first.
+        if (!turn.review.reserve(turn.route, session)) return;
+        if (service.host.terminalFailure()) service.startup = service.host.recover();
+        service.startup.whenComplete((ignored, failure) -> service.main.post(() -> {
+            if (!turn.active()) return;
+            if (failure != null || service != instance || service.stopping) {
+                turn.end("Pocket stopped");
+                return;
+            }
+            turn.review.offer(session, text, reviewedThread -> {
+                if (!turn.active() || service != instance || service.stopping) return;
+                // Reviewed input uses the ordinary manual voice path. The thread
+                // pin narrows its scope; no additional tools or grants are added.
+                JSONObject request = Json.obj("action", "send", "inputSource", "voice",
+                    "voiceSessionId", session, "text", text,
+                    reviewedThread == null ? "wakeOrigin" : "reviewedWakeThread",
+                    reviewedThread == null ? Boolean.TRUE : reviewedThread);
+                service.host.dispatch(request).whenComplete((reply, error) -> service.main.post(() -> {
+                    if (!turn.active() || service != instance || service.stopping) return;
+                    if (error == null && reply != null && reply.optBoolean("ok")) {
+                        if (turn.review.accepted(session) && firstAccepted != null) firstAccepted.run();
+                    } else if (error == null && reply != null && "wake_paused".equals(reply.optString("code"))) {
+                        turn.end("Pocket is paused. Send a message in chat to resume.");
+                    } else {
+                        // A rejected first request must never leave a live call connecting.
+                        service.publish(Json.obj("type", "voice_error", "sessionId", session));
+                        if (firstAccepted != null) turn.end("Could not start voice. Check chat.");
+                    }
+                }));
+            });
+        }));
+    }
+
     static void reportVoiceFailure(Context context, String id, String reason) {
         try {
             JSONObject event = new JSONObject().put("type", "voice_delivery_error")
@@ -132,7 +198,9 @@ public final class AgentService extends Service {
                 try {
                     VoiceAnnouncement request = VoiceAnnouncement.fromEvent(event);
                     if (SubscriptionVoiceService.isActive()) {
-                        startForegroundService(SubscriptionVoiceSettings.announcementIntent(this, request));
+                        Intent delivery = SubscriptionVoiceSettings.announcementIntent(this, request);
+                        if (SubscriptionVoiceService.automatic()) startService(delivery);
+                        else startForegroundService(delivery);
                     } else {
                         JSONObject outcome = VoiceConversationInvitation.request(this, Json.obj(
                             "threadId", VoiceConversationInvitation.currentThread(this),

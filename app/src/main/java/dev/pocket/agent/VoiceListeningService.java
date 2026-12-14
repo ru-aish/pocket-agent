@@ -9,8 +9,6 @@ import android.app.Service;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
-import android.media.AudioManager;
-import android.media.ToneGenerator;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
@@ -21,7 +19,6 @@ import android.util.Log;
 import java.util.ArrayDeque;
 import java.util.LinkedHashSet;
 import java.util.UUID;
-import java.util.Arrays;
 import org.json.JSONObject;
 
 /** User-started assistant capture plus on-demand announcements from the running agent. */
@@ -44,6 +41,17 @@ public final class VoiceListeningService extends Service implements AgentService
     private final ArrayDeque<VoiceAnnouncement> pendingAnnouncements = new ArrayDeque<>();
     private final LinkedHashSet<String> acceptedIds = new LinkedHashSet<>();
     private DeepgramVoice voice;
+    private WakeTurn wakeTurn;
+    private boolean wakeSubmitted;
+
+    private void cancelWake() {
+        started = false;
+        active = false;
+        if (shortSpeech != null) shortSpeech.close();
+        if (defaultSpeech != null) defaultSpeech.close();
+        if (voice != null) { voice.cancelCapture(); voice.close(); }
+        stopSelf();
+    }
     private AndroidShortSpeechRecognizer shortSpeech;
     private AndroidDefaultSpeechRecognizer defaultSpeech;
     private HybridTranscriptArbiter transcriptArbiter;
@@ -51,9 +59,8 @@ public final class VoiceListeningService extends Service implements AgentService
     private long activeRecognitionCycle;
     private VoiceAnnouncement currentAnnouncement;
     private String activeTurn;
-    private boolean responding, userSpeaking, started, keepListening, microphoneEnabled, streamingReady, wakeStarted;
+    private boolean responding, userSpeaking, started, keepListening, microphoneEnabled, streamingReady;
     private boolean androidBargeInListening, androidBargeInTurn;
-    private boolean systemWakeReadyCuePending;
     private long utteranceAt, firstTokenAt;
     private final Runnable idleStop = () -> {
         if (started && microphoneEnabled && streamingReady && !responding && !userSpeaking && pendingAnnouncements.isEmpty()) {
@@ -88,9 +95,14 @@ public final class VoiceListeningService extends Service implements AgentService
         String action = intent.getAction();
         if (ACTION_STOP.equals(action)) { stopSelf(); return START_NOT_STICKY; }
         if (!ACTION_START.equals(action) && !ACTION_ANNOUNCE.equals(action)) return START_NOT_STICKY;
-        if (ACTION_START.equals(action) && intent.hasExtra(WakeWordService.EXTRA_WAKE_PREROLL)
-                && !WakeWordService.enabled(this)) {
-            if (!started) stopSelf();
+        if (intent.hasExtra(WakeTurn.EXTRA)) {
+            if (started) return START_NOT_STICKY;
+            wakeTurn = WakeWordService.claim(this, intent, this::cancelWake);
+            if (wakeTurn == null) { stopSelf(startId); return START_NOT_STICKY; }
+            wakeTurn.status("Listening · " + wakeTurn.route.label);
+            if (!wakeTurn.active()) { stopSelf(startId); return START_NOT_STICKY; }
+        } else if (WakeWordService.busy()) {
+            if (!started) stopSelf(startId);
             return START_NOT_STICKY;
         }
         VoiceAnnouncement request = null;
@@ -108,24 +120,7 @@ public final class VoiceListeningService extends Service implements AgentService
         }
         if (!started && !startOutput(request == null ? "" : request.id)) return START_NOT_STICKY;
         if (ACTION_START.equals(action)) {
-            byte[] wakePreroll = intent.getByteArrayExtra(WakeWordService.EXTRA_WAKE_PREROLL);
-            if (wakePreroll != null && wakePreroll.length > 0 && !microphoneEnabled) {
-                wakeStarted = true;
-                try {
-                    if (sttMode.usesDeepgramStt()) {
-                        voice.primeWakePcm(wakePreroll);
-                        if (sttMode.usesHybridArbitration() && shortSpeech != null)
-                            shortSpeech.primePcm(wakePreroll);
-                    } else {
-                        // The direct system recognizer cannot consume wake preroll. Cue the user
-                        // when it actually owns the microphone so the first command word is not lost.
-                        systemWakeReadyCuePending = true;
-                    }
-                }
-                catch (RuntimeException invalid) { Log.w("PocketVoice", "Invalid wake audio preroll", invalid); }
-                finally { Arrays.fill(wakePreroll, (byte) 0); }
-            }
-            keepListening = true;
+            keepListening = wakeTurn == null;
             if (!enableMicrophone()) {
                 keepListening = false;
                 stopSelf();
@@ -158,9 +153,11 @@ public final class VoiceListeningService extends Service implements AgentService
             stopSelf(); return false;
         }
         try {
-            if (Build.VERSION.SDK_INT >= 34) startForeground(NOTIFICATION_ID, notification("Preparing speech"),
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
-            else startForeground(NOTIFICATION_ID, notification("Preparing speech"));
+            if (wakeTurn == null) {
+                if (Build.VERSION.SDK_INT >= 34) startForeground(NOTIFICATION_ID, notification("Preparing speech"),
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+                else startForeground(NOTIFICATION_ID, notification("Preparing speech"));
+            }
         } catch (RuntimeException denied) {
             Log.w("PocketVoice", "Android denied speech foreground service", denied);
             AgentService.reportVoiceFailure(this, requestId, "Android denied speech in the background");
@@ -169,6 +166,7 @@ public final class VoiceListeningService extends Service implements AgentService
         sttMode = VoiceSttSettings.mode(this);
         started = true;
         AgentService.observe(this);
+        if (!AgentService.isRunning() && wakeTurn != null) { stopSelf(); return false; }
         if (!AgentService.isRunning())
             startForegroundService(new Intent(this, AgentService.class).setAction(AgentService.ACTION_START));
         voice = new DeepgramVoice(this, key, new DeepgramVoice.Callback() {
@@ -200,7 +198,7 @@ public final class VoiceListeningService extends Service implements AgentService
             }
             @Override public void onEmptyTurn() {
                 main.post(() -> {
-                    if (!started) return;
+                    if (!started || wakeSubmitted) return;
                     if (sttMode.usesDirectAndroidRecognizer()) {
                         if (androidBargeInTurn) {
                             androidBargeInTurn = false;
@@ -232,7 +230,7 @@ public final class VoiceListeningService extends Service implements AgentService
             }
             @Override public void onInterim(String text) {
                 main.post(() -> {
-                    if (started && sttMode.usesDeepgramStt()
+                    if (started && !wakeSubmitted && sttMode.usesDeepgramStt()
                             && text != null && !text.trim().isEmpty()) {
                         userSpeaking = true;
                         main.removeCallbacks(idleStop);
@@ -312,7 +310,7 @@ public final class VoiceListeningService extends Service implements AgentService
                         @Override public void onSpeechEnded() { systemSpeechEnded(); }
                         @Override public void onResult(String text) { systemUtterance(text); }
                         @Override public void onError() { systemRecognitionFailed(); }
-                    });
+                    }, wakeTurn == null);
                 voice.setPcmObserver(shortSpeech);
             }
         } else if (sttMode.usesDirectAndroidRecognizer()
@@ -337,9 +335,9 @@ public final class VoiceListeningService extends Service implements AgentService
             return false;
         }
         try {
-            if (Build.VERSION.SDK_INT >= 34) startForeground(NOTIFICATION_ID, notification("Listening for your voice"),
+            if (wakeTurn == null && Build.VERSION.SDK_INT >= 34) startForeground(NOTIFICATION_ID, notification("Listening for your voice"),
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE | ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
-            WakeWordService.pauseForConversation();
+            WakeWordService.pauseFor(this);
             microphoneEnabled = true;
             active = true;
             streamingReady = false;
@@ -439,22 +437,7 @@ public final class VoiceListeningService extends Service implements AgentService
         streamingReady = true;
         if (!userSpeaking) {
             showStatus("Listening · Android default only");
-            if (systemWakeReadyCuePending) {
-                systemWakeReadyCuePending = false;
-                playSystemReadyCue();
-            }
             resetIdle();
-        }
-    }
-
-    private void playSystemReadyCue() {
-        if (WakeWordService.playAcknowledgement()) return;
-        try {
-            ToneGenerator tone = new ToneGenerator(AudioManager.STREAM_NOTIFICATION, 80);
-            tone.startTone(ToneGenerator.TONE_PROP_BEEP, 120);
-            main.postDelayed(tone::release, 300L);
-        } catch (RuntimeException unavailable) {
-            Log.w("PocketVoice", "Could not play Android STT ready cue", unavailable);
         }
     }
 
@@ -506,11 +489,13 @@ public final class VoiceListeningService extends Service implements AgentService
             if (!responding) afterPlayback();
             return;
         }
+        if (wakeTurn != null) { stopSelf(); return; }
         if (!responding && keepListening && microphoneEnabled)
             scheduleDefaultSpeechRestart("Android speech recognition ended · retrying");
     }
 
     private void scheduleDefaultSpeechRestart(String status) {
+        if (wakeTurn != null) { if (!wakeSubmitted) stopSelf(); return; }
         if (!started || sttMode.usesDeepgramStt()
                 || !keepListening || !microphoneEnabled || responding) return;
         showStatus(status);
@@ -535,7 +520,9 @@ public final class VoiceListeningService extends Service implements AgentService
     }
 
     private void showStatus(String status) {
-        if (started) getSystemService(NotificationManager.class).notify(NOTIFICATION_ID, notification(status));
+        if (!started) return;
+        if (wakeTurn != null) wakeTurn.status(status);
+        else getSystemService(NotificationManager.class).notify(NOTIFICATION_ID, notification(status));
     }
 
     private void cancelSystemResultFallback() {
@@ -593,7 +580,7 @@ public final class VoiceListeningService extends Service implements AgentService
     }
 
     private void speechStarted() {
-        if (!started) return;
+        if (!started || wakeSubmitted) return;
         userSpeaking = true;
         main.removeCallbacks(idleStop);
         if (responding) {
@@ -651,12 +638,6 @@ public final class VoiceListeningService extends Service implements AgentService
     private void systemUtterance(String text) {
         if (!started || transcriptArbiter == null) return;
         cancelSystemResultFallback();
-        if (wakeStarted && text != null
-                && text.replaceFirst("(?i)^\\s*hey[,]?\\s+jarvis[,!?.\\s]*", "").trim().isEmpty()) {
-            if (shortSpeech != null) shortSpeech.cancelCycle();
-            systemRecognitionFailed();
-            return;
-        }
         HybridTranscriptArbiter.Choice choice = transcriptArbiter.systemFinal(
             activeRecognitionCycle, text, SystemClock.elapsedRealtime());
         if (choice == null && transcriptArbiter.systemEligible()) {
@@ -743,18 +724,15 @@ public final class VoiceListeningService extends Service implements AgentService
 
     private void sendUtterance(String text) {
         if (!started || voice == null || text == null || text.trim().isEmpty()) return;
-        if (wakeStarted) {
-            text = text.replaceFirst("(?i)^\\s*hey[,]?\\s+jarvis[,!?.\\s]*", "").trim();
-            if (text.isEmpty()) {
-                userSpeaking = false;
-                if (!responding) {
-                    showStatus("Listening for follow-up");
-                    if (sttMode.usesDirectAndroidRecognizer())
-                        scheduleDefaultSpeechRestart("Listening for follow-up");
-                    else if (streamingReady) resetIdle();
-                }
-                return;
-            }
+        if (wakeTurn != null) {
+            if (wakeSubmitted || !wakeTurn.active()) return;
+            wakeSubmitted = true;
+            wakeTurn.timeout(120_000);
+            // One accepted final. No live bridge or follow-up audio during the reply.
+            microphoneEnabled = false;
+            voice.setPcmObserver(null);
+            if (shortSpeech != null) shortSpeech.cancelCycle();
+            voice.cancelCapture();
         }
         if (responding) speechStarted();
         userSpeaking = false;
@@ -766,7 +744,7 @@ public final class VoiceListeningService extends Service implements AgentService
         utteranceAt = SystemClock.elapsedRealtime();
         firstTokenAt = 0;
         voice.startReply();
-        showStatus(sttMode.usesDirectAndroidRecognizer() && !androidBargeInListening
+        showStatus(wakeTurn != null || sttMode.usesDirectAndroidRecognizer() && !androidBargeInListening
             ? "Thinking" : "Thinking · listening for interruption");
         try {
             command(new JSONObject().put("action", "send")
@@ -781,6 +759,7 @@ public final class VoiceListeningService extends Service implements AgentService
     }
 
     private void command(JSONObject command) {
+        if (wakeTurn != null) { AgentService.submitWake(wakeTurn, command); return; }
         startService(new Intent(this, AgentService.class)
             .setAction(AgentService.ACTION_COMMAND).putExtra("command", command.toString()));
     }
@@ -810,8 +789,6 @@ public final class VoiceListeningService extends Service implements AgentService
         streamingReady = false;
         androidBargeInListening = false;
         androidBargeInTurn = false;
-        wakeStarted = false;
-        systemWakeReadyCuePending = false;
         main.removeCallbacks(idleStop);
         main.removeCallbacks(restartDefaultSpeech);
         main.removeCallbacks(defaultSpeechFinalTimeout);
@@ -824,8 +801,12 @@ public final class VoiceListeningService extends Service implements AgentService
         if (shortSpeech != null) { shortSpeech.close(); shortSpeech = null; }
         if (defaultSpeech != null) { defaultSpeech.close(); defaultSpeech = null; }
         transcriptArbiter = null;
-        if (voice != null) { voice.close(); voice = null; }
-        WakeWordService.resumeAfterConversation(this);
+        if (voice != null) {
+            if (wakeTurn != null) voice.cancelCapture();
+            voice.close(); voice = null;
+        }
+        if (wakeTurn != null) wakeTurn.destroyed(this);
+        WakeWordService.resumeAfter(this);
         stopForeground(STOP_FOREGROUND_REMOVE);
         super.onDestroy();
     }

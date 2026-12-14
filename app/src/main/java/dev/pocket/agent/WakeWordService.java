@@ -6,303 +6,419 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.media.AudioFormat;
 import android.media.AudioRecord;
-import android.media.MediaRecorder;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
-import android.os.Process;
-import android.util.Log;
-import java.util.concurrent.atomic.AtomicBoolean;
+import android.widget.Toast;
+import java.io.IOException;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Set;
 
 /**
- * Only the local detector and microphone run between conversations. The Node agent,
- * Deepgram sockets and voice output start after verified wake-word detection.
+ * Opt-in, non-sticky local listener. Main thread owns lifecycle and UI; the worker owns the
+ * detector and PCM. Only an explicitly armed session may hand an event (never audio)
+ * to a provider, after the old recorder has released the microphone.
  */
-public final class WakeWordService extends Service {
-    static final String ACTION_ENABLE = "dev.pocket.agent.WAKE_ENABLE";
-    static final String ACTION_DISABLE = "dev.pocket.agent.WAKE_DISABLE";
-    static final String EXTRA_WAKE_PREROLL = "dev.pocket.agent.WAKE_PREROLL";
-    private static final java.util.concurrent.atomic.AtomicInteger enrollmentSessions = new java.util.concurrent.atomic.AtomicInteger();
+public final class WakeWordService extends Service implements WakeTurn.Host {
+    private static final String ACTION_ENABLE = "dev.pocket.agent.WAKE_ENABLE";
+    private static final String ACTION_END_TURN = "dev.pocket.agent.WAKE_TURN_END";
+    private static final String ACTION_DISABLE = "dev.pocket.agent.WAKE_DISABLE";
     private static final int NOTIFICATION = 41;
     private static final String CHANNEL = "wakeword";
+    private static final String LISTENING = "Listening on this phone";
+    private static final String PAUSED = "Paused for voice input";
+    private static final String STARTING = "Checking local Spring model";
+    private static final String DETECTED = "Hey Jarvis detected · Open Pocket to start voice";
+    private static final Set<Object> otherMics = new HashSet<>();
+    private static final Set<Runnable> observers = new HashSet<>();
+    // Never wait on this monitor from the main looper. A rapid resume, or even a new
+    // Service instance, must wait for the old worker's finally to release AudioRecord.
+    private static final Object captureSlot = new Object();
     private static volatile WakeWordService running;
+    private static volatile String status = "Off";
+    private static long generation;
+    private WakeRoute automatic;
+    private WakeTurn turn;
+    private String recipient;
+    private boolean settling;
+    private final Runnable rearm = () -> { settling = false; listen(); };
 
-    private final Handler main = new Handler(Looper.getMainLooper());
-    private final AtomicBoolean recording = new AtomicBoolean();
-    private volatile AudioRecord microphone;
-    private volatile Thread thread;
-    private volatile boolean paused, transitioning;
-    private volatile boolean enabled;
-    private volatile float threshold = JarvisDetector.DEFAULT_THRESHOLD;
-    private JarvisDetector detector;
-    private WakeAcknowledgementSound acknowledgementSound;
+    private final SharedPreferences.OnSharedPreferenceChangeListener routeChange = (prefs, key) -> {
+        if (running != this || automatic == null) return;
+        if ("secret".equals(key) || WakeRoute.selected(this) != automatic ||
+                !recipient.equals(automatic.recipient(this)))
+            fail("Voice or provider changed. Enable Hey Jarvis again.");
+    };
 
-    static void updateThreshold(float value) {
-        WakeWordService service = running;
-        if (service != null) service.threshold = value;
+    static boolean busy() { return running != null && running.turn != null; }
+
+    static void stopTurn() {
+        if (busy()) running.turn.end(null);
     }
 
-    static boolean playAcknowledgement() {
-        WakeWordService service = running;
-        return service != null && service.acknowledgementSound != null
-            && service.acknowledgementSound.play();
+    static WakeTurn claim(Service owner, Intent intent, Runnable stop) {
+        WakeTurn pending = running == null ? null : running.turn;
+        if (pending == null || !otherMics.isEmpty() || !pending.claim(owner, intent, stop)) return null;
+        pauseFor(owner); // Do not rearm while Android is still destroying this child.
+        return pending;
     }
 
-    static boolean isListening() {
-        WakeWordService service = running;
-        AudioRecord record = service == null ? null : service.microphone;
-        return service != null && service.recording.get() && record != null &&
-            record.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING;
+    @Override public boolean permits(WakeTurn candidate) {
+        return running == this && turn == candidate && !settling && permitted()
+            && automatic != null && automatic == WakeRoute.selected(this);
     }
 
-    static boolean enabled(Context context) {
-        return context.getSharedPreferences("wakeword", MODE_PRIVATE).getBoolean("enabled", false);
+    private java.util.function.BiFunction<Context, WakeTurn, WakeDictation> dictation = WakeDictation::new;
+    @Override public WakeDictation newDictation(WakeTurn candidate) { return dictation.apply(this, candidate); }
+
+    @Override public boolean startLive(WakeRoute route, String nonce) {
+        Intent intent = route == WakeRoute.CODEX
+            ? SubscriptionVoiceSettings.conversationIntent(this)
+            : SubscriptionVoiceSettings.assistantIntent(this);
+        return startService(intent.putExtra(WakeTurn.EXTRA, nonce)) != null;
+    }
+
+    @Override public void systemReady(WakeTurn candidate) {
+        if (turn != candidate || !candidate.active()) return;
+        show("Listening · speak now");
+        if (turn == candidate && sound != null) sound.play();
+    }
+
+    @Override public void turnStatus(WakeTurn candidate, String message) {
+        if (running == this && turn == candidate) show(message);
+    }
+
+    @Override public void settled(WakeTurn candidate, String reason) {
+        if (turn != candidate) return;
+        turn = null;
+        if (running != this) return;
+        settling = true;
+        show(reason == null ? "Returning to local listening" : reason);
+        // Do not hear the speaker tail as another wake. Other owners must also
+        // release (including delayed native WebRTC disposal) before listen().
+        if (running == this) main.postDelayed(rearm, reason == null ? 600 : 2500);
+    }
+
+    // Only the app's foreground opt-in path may issue a fresh, one-use enable request.
+    static long request() { return ++generation; }
+
+    static boolean start(Context context, long token) {
+        return start(context, token, null);
+    }
+
+    static boolean start(Context context, long token, WakeRoute route) {
+        if (token == 0 || token != generation || running != null) return false;
+        if (route != null) {
+            String reason = route.unavailable(context);
+            if (reason != null || AgentService.isStopping()) {
+                Toast.makeText(context, reason == null ? "Pocket is stopping" : reason, Toast.LENGTH_LONG).show();
+                return false;
+            }
+            // Start the ordinary runtime only from the user's visible opt-in,
+            // never try to create a new foreground service at detection time.
+            if (!AgentService.isRunning())
+                context.startForegroundService(new Intent(context, AgentService.class)
+                    .setAction(AgentService.ACTION_START));
+        }
+        // Called only from the visible opt-in Activity. Promote synchronously in onStartCommand.
+        // A withdrawn request must be free to exit without Android's foreground-start timeout.
+        context.startService(new Intent(context, WakeWordService.class)
+            .setAction(ACTION_ENABLE).putExtra("request", ++generation)
+            .putExtra("route", route == null ? "" : route.name()));
+        return true;
     }
 
     static void disableImmediately(Context context) {
-        context.getSharedPreferences("wakeword", MODE_PRIVATE).edit()
-            .putBoolean("enabled", false).commit();
+        generation++;
         WakeWordService service = running;
-        if (service != null) {
-            service.enabled = false;
-            service.transitioning = false;
-            service.pause();
+        if (service != null) service.shutdown();
+        context.stopService(new Intent(context, WakeWordService.class));
+    }
+
+    // All mic reservations are created and removed on the main looper. A lease can predate
+    // the wake service. Ending one of two overlapping sessions must not start a listener.
+    static void pauseFor(Object owner) {
+        if (otherMics.add(owner) && running != null) {
+            running.retire();
+            if (running.turn == null && !running.settling) running.show(PAUSED);
         }
     }
 
-    static void pauseForConversation() {
-        WakeWordService service = running;
-        if (service != null) service.pauseAndWait();
+    static void resumeAfter(Object owner) {
+        if (otherMics.remove(owner) && otherMics.isEmpty() && running != null) running.listen();
     }
 
-    static void resumeAfterConversation(Context context) {
+    static boolean enabled() { return running != null; }
+    static String state() { return status; }
+    static boolean isListening() {
         WakeWordService service = running;
-        if (service != null) { service.transitioning = false; service.resume(); }
+        return service != null && service.microphone != null;
     }
 
-    static void pauseForEnrollment() {
-        enrollmentSessions.incrementAndGet();
-        pauseForConversation();
+    static void observe(Runnable onChange) { observers.add(onChange); }
+    static void unobserve(Runnable onChange) { observers.remove(onChange); }
+
+    private static void publish(String description) {
+        status = description;
+        for (Runnable observer : observers) observer.run();
     }
 
-    static void resumeAfterEnrollment() {
-        if (enrollmentSessions.updateAndGet(n -> Math.max(0, n - 1)) > 0) return;
-        WakeWordService service = running;
-        if (service != null) { service.transitioning = false; service.resume(); }
-    }
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final Runnable restore = () -> show(LISTENING);
+    private volatile AudioRecord microphone;
+    private volatile Thread worker;
+    private WakeAcknowledgementSound sound;
+
+    // Android can hide an ongoing foreground notification while audio is already flowing.
+    // Do not wait for a match (or poll Android on every 40 ms tick) to notice that.
+    private final BroadcastReceiver visibility = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            if (running == WakeWordService.this && !permitted()) fail("Wake notification disabled.");
+        }
+    };
 
     @Override public void onCreate() {
         super.onCreate();
-        running = this;
-        acknowledgementSound = new WakeAcknowledgementSound(this);
         getSystemService(NotificationManager.class).createNotificationChannel(
-            new NotificationChannel(CHANNEL, "Hey Jarvis wake-word detector",
-                NotificationManager.IMPORTANCE_LOW));
+            new NotificationChannel(CHANNEL, "Hey Jarvis on this phone", NotificationManager.IMPORTANCE_LOW));
+        IntentFilter filter = new IntentFilter(NotificationManager.ACTION_APP_BLOCK_STATE_CHANGED);
+        filter.addAction(NotificationManager.ACTION_NOTIFICATION_CHANNEL_BLOCK_STATE_CHANGED);
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(visibility, filter, Context.RECEIVER_NOT_EXPORTED);
+        else registerReceiver(visibility, filter);
+    }
+
+    private boolean permitted() {
+        NotificationManager notifications = getSystemService(NotificationManager.class);
+        NotificationChannel channel = notifications.getNotificationChannel(CHANNEL);
+        return checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            && notifications.areNotificationsEnabled() && channel != null
+            && channel.getImportance() != NotificationManager.IMPORTANCE_NONE;
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
-        if (ACTION_DISABLE.equals(action)) {
+        if (ACTION_END_TURN.equals(action)) {
+            if (running != this) stopSelf(startId);
+            else if (turn != null && turn.identifier().equals(intent.getIdentifier())) stopTurn();
+        } else if (ACTION_DISABLE.equals(action)) {
             disableImmediately(this);
-            stopSelf();
-            return START_NOT_STICKY;
-        }
-        if (ACTION_ENABLE.equals(action)) {
-            boolean keyConfigured;
-            try { keyConfigured = new VoiceCredentialStore(this).configured(); }
-            catch (RuntimeException unavailable) {
-                Log.w("JarvisWake", "Deepgram key cannot be read; wake word not enabled");
-                stopSelf(); return START_NOT_STICKY;
+        } else if (!ACTION_ENABLE.equals(action) || intent.getLongExtra("request", -1) != generation) {
+            if (running != this) stopSelf(startId);
+        } else {
+            generation++;
+            if (!permitted()) fail("Allow microphone access and notifications to use Hey Jarvis.");
+            else if (!WakeWordSettings.candidatePresent(this)) fail(WakeWordSettings.UNAVAILABLE);
+            else if (running != this) {
+                try {
+                    String selected = intent.getStringExtra("route");
+                    automatic = selected == null || selected.isEmpty() ? null : WakeRoute.valueOf(selected);
+                    if (automatic != null && automatic != WakeRoute.selected(this)) {
+                        fail("Voice mode changed. Enable Hey Jarvis again.");
+                        return START_NOT_STICKY;
+                    }
+                    int types = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+                    if (automatic != null) {
+                        recipient = automatic.recipient(this);
+                        if (recipient == null) { fail("Check your voice and AI connections."); return START_NOT_STICKY; }
+                        types |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK;
+                        getSharedPreferences("provider-secrets", 0).registerOnSharedPreferenceChangeListener(routeChange);
+                        if (automatic.voicePrefs() != null) getSharedPreferences(automatic.voicePrefs(), 0)
+                            .registerOnSharedPreferenceChangeListener(routeChange);
+                        getSharedPreferences("pocket-ui", 0).registerOnSharedPreferenceChangeListener(routeChange);
+                        getSharedPreferences("voice_stt", 0).registerOnSharedPreferenceChangeListener(routeChange);
+                    }
+                    startForeground(NOTIFICATION, notification(STARTING), types);
+                    sound = new WakeAcknowledgementSound(this);
+                    running = this;
+                    listen();
+                } catch (RuntimeException denied) {
+                    fail("Could not start the local listener.");
+                }
             }
-            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED ||
-                !keyConfigured) {
-                stopSelf(); return START_NOT_STICKY;
-            }
-            getSharedPreferences("wakeword", MODE_PRIVATE).edit().putBoolean("enabled", true).apply();
         }
-        enabled = enabled(this);
-        threshold = WakeWordSettings.threshold(this);
-        if (!enabled) { stopSelf(); return START_NOT_STICKY; }
-        try {
-            startForeground(NOTIFICATION, notification("Ready for Hey Jarvis"),
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
-        } catch (RuntimeException rejected) {
-            Log.e("JarvisWake", "Android refused foreground mic access", rejected);
-            stopSelf();
-            return START_NOT_STICKY;
-        }
-        if (!paused && !transitioning) resume();
-        return START_STICKY;
+        return START_NOT_STICKY;
     }
 
     private Notification notification(String description) {
-        PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class),
+        PendingIntent open = PendingIntent.getActivity(this, 41, new Intent(this, MainActivity.class),
             PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-        PendingIntent stop = PendingIntent.getService(this, 1, new Intent(this, WakeWordService.class)
+        PendingIntent stop = PendingIntent.getService(this, 41, new Intent(this, WakeWordService.class)
             .setAction(ACTION_DISABLE), PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-        return new Notification.Builder(this, CHANNEL)
+        Notification.Builder note = new Notification.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .setContentTitle("Pocket Agent · Hey Jarvis enabled")
+            .setContentTitle("Pocket Agent · Spring (Phase 115)")
             .setContentText(description).setContentIntent(open)
-            .setOngoing(true).setOnlyAlertOnce(true)
-            .addAction(new Notification.Action.Builder(null, "Disable wake word", stop).build()).build();
-    }
-
-    private synchronized void resume() {
-        if (!enabled || transitioning || recording.get() || (enrollmentSessions.get() != 0)) return;
-        if (VoiceListeningService.isActive() || SubscriptionVoiceService.isActive()) {
-            paused = true; return;
+            .setDeleteIntent(stop).setLocalOnly(true).setOngoing(true).setOnlyAlertOnce(true)
+            .setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+            .addAction(new Notification.Action.Builder(null, "Stop listening", stop).build());
+        if (turn != null) {
+            PendingIntent end = PendingIntent.getService(this, 42, new Intent(this, WakeWordService.class)
+                .setAction(ACTION_END_TURN).setIdentifier(turn.identifier()), PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            note.addAction(new Notification.Action.Builder(null,
+                automatic == WakeRoute.CODEX ? "Disconnect voice" : "End request", end).build());
         }
-        paused = false;
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return;
-        recording.set(true);
-        thread = new Thread(this::detectLoop, "HeyJarvisDetector");
-        thread.setDaemon(true);
-        thread.start();
+        return note.setStyle(new Notification.BigTextStyle().bigText(description)).build();
     }
 
-    private void pauseAndWait() {
-        pause();
-        Thread previous = thread;
-        if (previous != null && previous != Thread.currentThread()) {
-            try { previous.join(1200); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
-        }
+    private void show(String description) {
+        if (running != this) return;
+        if (!permitted()) { fail("Microphone or notification permission unavailable."); return; }
+        getSystemService(NotificationManager.class).notify(NOTIFICATION, notification(description));
+        publish(description);
     }
 
-    private synchronized void pause() {
-        paused = true;
-        recording.set(false);
-        AudioRecord old = microphone;
-        if (old != null) {
-            try { old.stop(); } catch (RuntimeException ignored) { }
-        }
-    }
-
-    private void detectLoop() {
-        Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO);
-        AudioRecord record = null;
-        boolean triggered = false;
-        boolean failed = false;
-        byte[] wakeTail = null;
-        try {
-            if (detector == null) detector = new JarvisDetector(this);
-            else detector.reset();
-            int buffer = AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT);
-            if (buffer < 0) throw new IllegalStateException("16 kHz microphone unavailable");
-            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
-                throw new SecurityException("Microphone permission revoked");
-            record = new AudioRecord(WakeWordSettings.audioSource(this), 16000,
-                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, Math.max(4096, buffer));
-            if (record.getState() != AudioRecord.STATE_INITIALIZED)
-                throw new IllegalStateException("Microphone initialization failed");
-            // Pausing while ONNX loads must not allow a late microphone acquisition.
-            synchronized (this) {
-                if (!recording.get() || paused || (enrollmentSessions.get() != 0)) return;
-                microphone = record;
-                record.startRecording();
-                if (record.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING)
-                    throw new IllegalStateException("Microphone record permission unavailable");
+    private void listen() {
+        if (running != this || worker != null || turn != null || settling) return;
+        if (!otherMics.isEmpty()) { show(PAUSED); return; }
+        show(STARTING);
+        if (running != this) return;
+        worker = new Thread(() -> {
+            synchronized (captureSlot) {
+                if (worker == Thread.currentThread()) capture();
             }
-            final JarvisProfile.Profile profile = JarvisProfile.read(this);
-            short[] data = new short[1280];
-            int pending = 0;
-            short[][] history = new short[10][1280];
-            int historyPosition = 0;
-            while (recording.get()) {
-                int n = record.read(data, pending, data.length - pending);
-                if (n <= 0) { failed = recording.get(); break; }
-                pending += n;
-                if (pending != data.length) continue;
-                pending = 0;
-                System.arraycopy(data, 0, history[historyPosition], 0, data.length);
-                historyPosition = (historyPosition + 1) % history.length;
-                float baseConfidence = detector.process(data);
-                float confidence = profile == null ? baseConfidence
-                    : profile.adjust(detector.featureSnapshot(), baseConfidence);
-                if (confidence >= threshold) {
-                    triggered = true;
-                    transitioning = true;
-                    recording.set(false);
-                    wakeTail = new byte[history.length * data.length * 2];
-                    for (int block = 0; block < history.length; block++) {
-                        short[] pcm = history[(historyPosition + block) % history.length];
-                        for (int i = 0; i < pcm.length; i++) {
-                            int offset = (block * pcm.length + i) * 2;
-                            wakeTail[offset] = (byte) pcm[i];
-                            wakeTail[offset + 1] = (byte) (pcm[i] >>> 8);
-                        }
-                    }
-                    Log.i("JarvisWake", "Hey Jarvis detected (confidence=" + confidence + ")");
-                }
-            }
-        } catch (Exception error) {
-            failed = true;
-            Log.e("JarvisWake", "Wake-word listening stopped", error);
-        } finally {
+        }, "Spring-local");
+        worker.start();
+    }
+
+    private synchronized void retire() {
+        main.removeCallbacks(restore);
+        worker = null; // invalidate in-flight loading, model ticks and queued notifications
+        if (microphone != null) {
+            try { microphone.stop(); } catch (IllegalStateException ignored) { }
             microphone = null;
-            if (record != null) {
-                try { record.stop(); } catch (RuntimeException ignored) { }
-                try { record.release(); } catch (RuntimeException releaseFailure) { Log.w("JarvisWake","Microphone release failed",releaseFailure); }
-            }
-            recording.set(false);
-            thread = null;
-            final boolean handoff = triggered;
-            final boolean needsBackoff = failed;
-            final byte[] finalWakeTail = wakeTail;
-            main.post(() -> {
-                if (handoff && enabled && !paused) {
-                    paused = true;
-                    getSystemService(NotificationManager.class).notify(
-                        NOTIFICATION, notification("Active voice conversation"));
-                    if (VoiceSttSettings.mode(this).usesDeepgramStt()) playAcknowledgement();
-                    try {
-                        startForegroundService(SubscriptionVoiceSettings.wakeIntent(this)
-                            .putExtra(EXTRA_WAKE_PREROLL, finalWakeTail));
-                    } catch (RuntimeException denied) {
-                        Log.e("JarvisWake", "Voice handoff unavailable", denied);
-                        paused = false;
-                        transitioning = false;
-                        resume();
-                    }
-                } else if (enabled && !paused && !VoiceListeningService.isActive() && !SubscriptionVoiceService.isActive()
-                        && !(enrollmentSessions.get() != 0)) {
-                    transitioning = false;
-                    if (needsBackoff) {
-                        getSystemService(NotificationManager.class).notify(NOTIFICATION,
-                            notification("Microphone unavailable · retrying in three seconds"));
-                        main.postDelayed(this::resume, 3000);
-                    } else resume();
-                }
-            });
         }
+    }
+
+    private synchronized boolean acquire(Thread session, AudioRecord record) {
+        if (worker != session || !permitted()) return false;
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
+            throw new SecurityException("Microphone permission unavailable");
+        record.startRecording();
+        if (record.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING)
+            throw new IllegalStateException("Microphone not recording");
+        microphone = record;
+        return true;
+    }
+
+    private void capture() {
+        Thread session = Thread.currentThread();
+        short[] block = new short[JarvisDetector.BLOCK];
+        AudioRecord record = null;
+        try (JarvisDetector detector = WakeWordSettings.load(this)) {
+            if (worker != session) return;
+            int size = AudioRecord.getMinBufferSize(JarvisDetector.SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+            if (size <= 0) throw new IllegalStateException("16 kHz audio unavailable");
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
+                throw new SecurityException("Microphone permission unavailable");
+            record = new AudioRecord(WakeWordSettings.audioSource(this), JarvisDetector.SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, Math.max(4096, size));
+            if (record.getState() != AudioRecord.STATE_INITIALIZED || !acquire(session, record))
+                throw new IllegalStateException("Microphone unavailable");
+            main.post(() -> { if (worker == session) show(automatic == null
+                ? LISTENING + " · Sound only" : "Auto voice armed · " + automatic.label); });
+            while (worker == session) {
+                int n = record.read(block, 0, block.length, AudioRecord.READ_BLOCKING);
+                if (n <= 0) throw new IllegalStateException("Audio input interrupted");
+                if (worker != session) break;
+                boolean detected = detector.accept(block, n);
+                Arrays.fill(block, (short) 0);
+                if (detected) {
+                    main.post(() -> acknowledge(session));
+                    if (automatic != null) break;
+                }
+            }
+        } catch (IOException invalid) {
+            main.post(() -> { if (worker == session) fail("Spring model is missing or invalid."); });
+        } catch (RuntimeException unavailable) {
+            main.post(() -> { if (worker == session) fail("Local listener stopped. Check microphone access."); });
+        } finally {
+            Arrays.fill(block, (short) 0);
+            synchronized (this) {
+                if (microphone == record) microphone = null;
+                if (record != null) record.release();
+            }
+        }
+    }
+
+    private void acknowledge(Thread session) {
+        if (worker != session || running != this) return;
+        if (automatic != null) {
+            if (turn != null || settling || !otherMics.isEmpty()) return;
+            retire();
+            if (!permitted() || automatic.unavailable(this) != null ||
+                    !recipient.equals(automatic.recipient(this))) {
+                fail("Voice settings or permission changed. Enable Hey Jarvis again.");
+                return;
+            }
+            if (VoiceListeningService.isRunning() || SubscriptionVoiceService.isActive()) {
+                show(PAUSED);
+                main.postDelayed(rearm, 500);
+                return;
+            }
+            WakeTurn next = new WakeTurn(this, automatic);
+            turn = next;
+            show("Hey Jarvis detected · preparing voice");
+            if (!next.active()) return;
+            // Android's system recognizer can take time to bind. Give its single
+            // cue on ready, not when the user would still lose the first words.
+            boolean cue = automatic != WakeRoute.SYSTEM && sound != null && sound.play();
+            // stop() unblocks read but does not imply release(). Cross the same
+            // monitor as capture's finally, without ever blocking the main looper.
+            new Thread(() -> {
+                synchronized (captureSlot) { /* detector and AudioRecord are gone */ }
+                main.postDelayed(() -> {
+                    if (turn != next) return;
+                    if (!otherMics.isEmpty()) next.end("Microphone busy");
+                    else next.released();
+                }, cue ? 250 : 0); // 220 ms cue must not reach the command VAD.
+            }, "Spring-handoff").start();
+            return;
+        }
+        show(DETECTED);
+        if (sound != null) sound.play();
+        main.removeCallbacks(restore);
+        main.postDelayed(restore, 5000);
+    }
+
+    private void fail(String reason) {
+        shutdown();
+        Toast.makeText(this, reason, Toast.LENGTH_LONG).show();
+        stopSelf();
+    }
+
+    private void shutdown() {
+        retire();
+        if (running == this) {
+            running = null;
+            publish("Off");
+        }
+        if (turn != null) turn.end(null);
+        main.removeCallbacks(rearm);
+        settling = false;
+        getSharedPreferences("provider-secrets", 0).unregisterOnSharedPreferenceChangeListener(routeChange);
+        if (automatic != null && automatic.voicePrefs() != null)
+            getSharedPreferences(automatic.voicePrefs(), 0).unregisterOnSharedPreferenceChangeListener(routeChange);
+        getSharedPreferences("pocket-ui", 0).unregisterOnSharedPreferenceChangeListener(routeChange);
+        getSharedPreferences("voice_stt", 0).unregisterOnSharedPreferenceChangeListener(routeChange);
+        if (sound != null) { sound.close(); sound = null; }
+        stopForeground(STOP_FOREGROUND_REMOVE);
     }
 
     @Override public void onDestroy() {
-        enabled = false;
-        main.removeCallbacksAndMessages(null);
-        pause();
-        Thread previous = thread;
-        if (previous != null && previous != Thread.currentThread()) {
-            try { previous.join(1500); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
-        }
-        if (detector != null && (previous == null || !previous.isAlive())) {
-            try { detector.close(); } catch (Exception problem) { Log.w("JarvisWake", "Failed releasing model", problem); }
-            detector = null;
-        }
-        if (acknowledgementSound != null) {
-            try { acknowledgementSound.close(); } catch (RuntimeException releaseFailure) { Log.w("JarvisWake","Acknowledgement sound release failed",releaseFailure); }
-            acknowledgementSound = null;
-        }
-        running = null;
-        stopForeground(STOP_FOREGROUND_REMOVE);
+        unregisterReceiver(visibility);
+        shutdown();
         super.onDestroy();
     }
 

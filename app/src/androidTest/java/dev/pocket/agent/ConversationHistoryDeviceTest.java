@@ -24,6 +24,24 @@ public class ConversationHistoryDeviceTest {
             assertEquals(0,store.listConversations("'; DROP TABLE conversation_history --").length());assertEquals(1,store.listConversations("bal").length());
         }finally{context.deleteDatabase(name);}
     }
+    @Test public void voiceOriginIsNotInferredFromUserTextWhenReopening() throws Exception {
+        Context context=InstrumentationRegistry.getInstrumentation().getTargetContext();
+        String name="wake-history-instrumentation.db"; context.deleteDatabase(name);
+        try(StateStore store=new StateStore(context,name)){
+            String text="[Hands-free · unverified speech] same text";
+            JSONObject saved=checkpoint(text,1);
+            saved.getJSONArray("mainMessages")
+                .put(new JSONObject().put("role","user").put("content",text).put("timestamp",2).put("wakeOrigin",true))
+                .put(new JSONObject().put("role","assistant").put("content","Reply").put("timestamp",3).put("wakeOrigin",true));
+            store.saveDurable(saved);
+            store.saveDurable(saved);
+            JSONArray restored=store.resumeMainConversation(saved.getString("mainThreadId"));
+            assertEquals(3,restored.length());
+            assertFalse(restored.getJSONObject(0).optBoolean("wakeOrigin"));
+            assertTrue(restored.getJSONObject(1).getBoolean("wakeOrigin"));
+            assertTrue(restored.getJSONObject(2).getBoolean("wakeOrigin"));
+        } finally { context.deleteDatabase(name); }
+    }
     @Test public void drawerSearchAndPagesReadTheOriginalArchive() throws Exception {
         Context context=InstrumentationRegistry.getInstrumentation().getTargetContext();
         String name="drawer-history-instrumentation.db"; context.deleteDatabase(name);

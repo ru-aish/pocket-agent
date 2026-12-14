@@ -1,0 +1,78 @@
+name: Spring · offline emulator
+on:
+  push:
+    branches: ['voice/rs1-*']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: rs1-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22.22.2'
+          cache: npm
+          cache-dependency-path: runtime/package-lock.json
+      - name: Build the bundled runtime
+        working-directory: runtime
+        run: npm ci && npm run build
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v4
+      - run: sdkmanager 'platforms;android-36' 'build-tools;36.0.0'
+      - uses: gradle/actions/setup-gradle@v5
+      - name: Build isolated debug app and tests without a model
+        run: |
+          ./gradlew --no-daemon -PuiPreview :app:assembleDebug :app:assembleDebugAndroidTest
+          mkdir -p rs1-apks rs1-phone
+          cp app/build/outputs/apk/debug/app-arm64-v8a-debug.apk rs1-phone/Pocket-Agent-Spring-arm64.apk
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs rs1-phone/Pocket-Agent-Spring-arm64.apk > rs1-phone/signature.txt
+          git rev-parse HEAD > rs1-phone/SOURCE_COMMIT.txt
+          (cd rs1-phone && sha256sum *.apk > SHA256SUMS.txt)
+          cp app/build/outputs/apk/debug/app-x86_64-debug.apk rs1-apks/
+          cp app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk rs1-apks/
+          for file in rs1-apks/*.apk rs1-phone/*.apk; do
+            unzip -Z1 "$file" > entries.txt
+            if grep -Eiq '\.(onnx|npz|jck)$|libonnxruntime' entries.txt; then exit 1; fi
+            unzip -l "$file" > lengths.txt
+            if grep -Eq '^[[:space:]]*1847204[[:space:]]' lengths.txt; then exit 1; fi
+          done
+          git rev-parse HEAD > rs1-apks/SOURCE_COMMIT.txt
+          (cd rs1-apks && sha256sum *.apk > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v6
+        with:
+          name: rs1-isolated-debug
+          path: rs1-apks/
+          retention-days: 7
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Spring-clean-arm64
+          path: rs1-phone/
+          retention-days: 7
+      - run: sudo chmod 666 /dev/kvm
+      - name: Verify missing model, policy and native settings offline
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -no-audio -no-boot-anim
+          script: bash .github/scripts/run-rs1.sh
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: rs1-clean-emulator
+          path: rs1-evidence/
+          if-no-files-found: ignore
+          retention-days: 14
