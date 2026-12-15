@@ -257,6 +257,8 @@ public final class WakeWordService extends Service {
             int rate = WakeDetector.SAMPLE_RATE;
             int size = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
             if (size <= 0) throw new IllegalStateException("Input unavailable");
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
+                throw new SecurityException("Microphone permission was revoked");
             record = new AudioRecord(WakeWordSettings.audioSource(this), rate, AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT, Math.max(4096, size));
             synchronized (this) {

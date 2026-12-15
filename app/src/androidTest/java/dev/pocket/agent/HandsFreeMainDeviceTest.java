@@ -67,6 +67,11 @@ public final class HandsFreeMainDeviceTest {
             test.runOnMainSync(() -> WakeWordService.arm(activity));
             waitFor(() -> current.get().optString("mainThreadId").length() == 36 && WakeWordService.isListening(),
                 "Runtime and real emulator microphone should be available");
+            String previousThread = current.get().optString("mainThreadId");
+            test.runOnMainSync(() -> activity.startService(new Intent(activity, AgentService.class)
+                .setAction(AgentService.ACTION_COMMAND).putExtra("command", Json.obj("action", "new_main").toString())));
+            waitFor(() -> current.get().optString("mainThreadId").length() == 36
+                && !previousThread.equals(current.get().optString("mainThreadId")), "Expected a fresh fixture chat");
             JSONObject initial = current.get();
             int before = initial.optJSONArray("tasks").length();
             // Explicitly replace only the detection + recognizer + speaker boundaries.
@@ -117,9 +122,12 @@ public final class HandsFreeMainDeviceTest {
             JSONArray tasks = current.get().optJSONArray("tasks");
             assertEquals(before+1, tasks.length());
             assertEquals("running", tasks.optJSONObject(before).optString("status"));
+            String workerId = tasks.optJSONObject(before).optString("conversationId");
+            assertFalse(workerId.isEmpty());
             waitFor(() -> !current.get().optBoolean("busy")
-                && current.get().optJSONArray("messages").toString().contains("Worker finished:"),
-                "Worker completion should appear in main chat");
+                && "completed".equals(current.get().optJSONArray("tasks").optJSONObject(before).optString("status"))
+                && current.get().optJSONArray("messages").toString().contains("Worker finished: " + workerId),
+                "This worker's completion should appear in the fresh main chat");
             JSONArray messages = current.get().optJSONArray("messages");
             int hits = 0;
             for (int i=0; i<messages.length(); i++) {
