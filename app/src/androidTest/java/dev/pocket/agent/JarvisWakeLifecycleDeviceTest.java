@@ -21,6 +21,17 @@ public final class JarvisWakeLifecycleDeviceTest {
         assertTrue(check.getAsBoolean());
     }
 
+    @Test public void microphoneRecoveryUsesABoundedBudgetThatResetsAfterStableCapture() {
+        WakeWordService.MicrophoneRetry timeout = new WakeWordService.MicrophoneRetry();
+        assertEquals(1_000, timeout.delayAfterFailure(0));
+        assertEquals(2_500, timeout.delayAfterFailure(100));
+        assertEquals(-1, timeout.delayAfterFailure(100));
+        assertEquals(-1, timeout.delayAfterFailure(29_999));
+        assertEquals(1_000, timeout.delayAfterFailure(30_000));
+        timeout.reset();
+        assertEquals(1_000, timeout.delayAfterFailure(0));
+    }
+
     @Test public void wakeNeedsFreshOptInAndReleasesMicrophoneOnStop() {
         Instrumentation inst = InstrumentationRegistry.getInstrumentation();
         Context app = inst.getTargetContext();

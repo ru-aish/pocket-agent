@@ -126,6 +126,31 @@ public class HandsFreeSpeechDeviceTest {
         }
     }
 
+    @Test public void startsSpeakingAtCjkSentenceBoundaryWithoutASpace() {
+        Harness h = new Harness("system");
+        try {
+            device.runOnMainSync(() -> {
+                h.speech.start();
+                h.input.result("Test sentence boundaries");
+                h.speech.onAgentEvent(event("voice_delta", h.session, "第一句。第二句"));
+                assertNotNull(h.engine);
+                h.engine.init.onInit(TextToSpeech.SUCCESS);
+            });
+            device.waitForIdleSync();
+            assertEquals(List.of("第一句。"), h.engine.spoken);
+            assertFalse(h.completed);
+            device.runOnMainSync(() -> {
+                h.speech.onAgentEvent(event("voice_delta", h.session, "结束了！"));
+                h.speech.onAgentEvent(event("voice_end", h.session, ""));
+                h.engine.progress.onDone(h.engine.utterance);
+            });
+            device.waitForIdleSync();
+            assertEquals(List.of("第一句。", "第二句结束了！"), h.engine.spoken);
+        } finally {
+            device.runOnMainSync(h.speech::close);
+        }
+    }
+
     private static JSONObject event(String type, String id, String text) {
         return Json.obj("type", type, "sessionId", id, "text", text);
     }

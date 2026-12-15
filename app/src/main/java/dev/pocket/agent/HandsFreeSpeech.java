@@ -260,8 +260,8 @@ final class HandsFreeSpeech implements AutoCloseable, AgentService.Observer {
         for (int i = 0; i < limit; i++) {
             char c = value.charAt(i);
             if (Character.isWhitespace(c)) whitespace = i + 1;
-            if (".!?。！？".indexOf(c) >= 0 && i + 1 < length
-                    && Character.isWhitespace(value.charAt(i + 1))) return i + 1;
+            if ("。！？".indexOf(c) >= 0 || (".!?".indexOf(c) >= 0 && i + 1 < length
+                    && Character.isWhitespace(value.charAt(i + 1)))) return i + 1;
         }
         if (length < MAX_CHUNK && !streamEnded) return 0;
         if (limit > 0 && Character.isHighSurrogate(value.charAt(limit - 1))) limit--;

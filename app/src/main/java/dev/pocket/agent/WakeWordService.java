@@ -19,6 +19,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.SystemClock;
 import java.util.Arrays;
 import java.util.UUID;
 import org.json.JSONObject;
@@ -37,7 +38,8 @@ public final class WakeWordService extends Service {
     private static int enrollment;
     private static String pendingDeepgramStart;
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final Runnable rearm = this::listen;
+    private final Runnable rearm = () -> { settling = false; listen(); };
+    private final MicrophoneRetry microphoneRetry = new MicrophoneRetry();
     private volatile AudioRecord microphone;
     private volatile Thread reader;
     private volatile float threshold = JarvisDetector.DEFAULT_THRESHOLD;
@@ -242,7 +244,7 @@ public final class WakeWordService extends Service {
         Thread previous = reader;
         reader = null;
         if (microphone != null) {
-            try { microphone.stop(); } catch (IllegalStateException ignored) { }
+            try { microphone.stop(); } catch (RuntimeException ignored) { }
             microphone = null;
         }
         return previous;
@@ -252,8 +254,10 @@ public final class WakeWordService extends Service {
         AudioRecord record = null;
         short[] block = new short[WakeDetector.BLOCK_SAMPLES];
         Thread current = Thread.currentThread();
-        boolean matched = false;
+        boolean matched = false, microphoneFailure = false;
+        long inputStartedAt = -1;
         try (WakeDetector detector = WakeWordSettings.open(this, () -> threshold)) {
+            microphoneFailure = true;
             int rate = WakeDetector.SAMPLE_RATE;
             int size = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
             if (size <= 0) throw new IllegalStateException("Input unavailable");
@@ -262,43 +266,76 @@ public final class WakeWordService extends Service {
             record = new AudioRecord(WakeWordSettings.audioSource(this), rate, AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT, Math.max(4096, size));
             synchronized (this) {
-                if (reader != current || !permitted()) return;
+                if (reader != current) return;
+                if (!permitted()) throw new SecurityException("Microphone or notification permission was revoked");
                 record.startRecording();
                 if (record.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING)
                     throw new IllegalStateException("Input unavailable");
                 microphone = record;
+                inputStartedAt = SystemClock.elapsedRealtime();
             }
             main.post(() -> {
                 if (reader == current) show(AgentService.wakePaused() ? "Pocket paused · Send a chat message to resume"
                     : "Listening on this phone");
             });
             while (reader == current) {
+                microphoneFailure = true;
                 int count = record.read(block, 0, block.length, AudioRecord.READ_BLOCKING);
                 if (reader != current) break;
                 if (count <= 0) throw new IllegalStateException("Input stopped");
+                microphoneFailure = false;
                 matched = detector.accept(block, count);
                 Arrays.fill(block, (short) 0);
                 if (matched) break;
             }
+        } catch (SecurityException denied) {
+            matched = false;
+            microphoneFailure = false;
         } catch (Exception unavailable) {
             // Don't log audio, detector scores or provider information.
+            matched = false;
         } finally {
             Arrays.fill(block, (short) 0);
             if (record != null) {
                 try { record.release(); } catch (RuntimeException ignored) { }
             }
             synchronized (this) { if (microphone == record) microphone = null; }
-            boolean trigger = matched;
+            boolean trigger = matched, retryable = microphoneFailure;
+            long activeFor = inputStartedAt < 0 ? 0 : SystemClock.elapsedRealtime() - inputStartedAt;
             main.post(() -> {
                 if (reader != current || running != this) return;
                 reader = null;
-                if (trigger) detected();
-                else {
-                    disableImmediately(this);
-                    android.widget.Toast.makeText(this, "Hey Jarvis stopped. Check the model and microphone.",
-                        android.widget.Toast.LENGTH_LONG).show();
+                if (trigger) {
+                    microphoneRetry.reset();
+                    detected();
+                } else {
+                    long delay = retryable && permitted() ? microphoneRetry.delayAfterFailure(activeFor) : -1;
+                    if (delay >= 0) {
+                        settling = true;
+                        show("Microphone interrupted · Retrying");
+                        main.postDelayed(rearm, delay);
+                    } else {
+                        disableImmediately(this);
+                        android.widget.Toast.makeText(this, "Hey Jarvis stopped. Check the model and microphone.",
+                            android.widget.Toast.LENGTH_LONG).show();
+                    }
                 }
             });
+        }
+    }
+
+    // A still-armed service can recover from temporary audio failures, but
+    // prompt fail-closed for permission/model errors and don't loop forever.
+    static final class MicrophoneRetry {
+        private int attempts;
+        void reset() { attempts = 0; }
+        long delayAfterFailure(long activeForMs) {
+            if (activeForMs >= 30_000) reset();
+            return switch (attempts) {
+                case 0 -> { attempts++; yield 1_000; }
+                case 1 -> { attempts++; yield 2_500; }
+                default -> -1;
+            };
         }
     }
 
@@ -373,7 +410,7 @@ public final class WakeWordService extends Service {
                 if (running == WakeWordService.this) {
                     settling = true;
                     show(result == null ? "Returning to local listening" : result);
-                    main.postDelayed(() -> { settling = false; rearm.run(); }, 650);
+                    main.postDelayed(rearm, 650);
                 }
             }
         }
@@ -387,6 +424,9 @@ public final class WakeWordService extends Service {
         retire();
         if (request != null) request.complete(null);
         main.removeCallbacksAndMessages(null);
+        microphoneRetry.reset();
+        settling = false;
+        pause = false;
         for (String name : new String[]{"pocket-ui","voice_stt","voice-credentials","groq-voice-credentials","provider-secrets"})
             getSharedPreferences(name, MODE_PRIVATE).unregisterOnSharedPreferenceChangeListener(preferences);
         if (sound != null) { sound.close(); sound = null; }

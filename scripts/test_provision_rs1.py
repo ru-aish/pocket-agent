@@ -6,6 +6,7 @@ import unittest
 
 SCRIPT = Path(__file__).resolve().with_name("provision-rs1.sh")
 PIN = "845f48f7fb2fc642a69c272123485da8cf5034c111bd5d1dbed643ab04cfef58"
+WRONG_HASH = "0" * 64
 
 
 class SpringProvisionTests(unittest.TestCase):
@@ -17,11 +18,12 @@ class SpringProvisionTests(unittest.TestCase):
         self.pack.write_text("this is not a model")
         self.log = root / "adb.log"
         self.env = {
-            "PATH": f"{root}:/usr/bin:/bin", "PIN": PIN, "ADB_LOG": str(self.log),
+            "PATH": f"{root}:/usr/bin:/bin", "LOCAL_HASH": PIN, "DEVICE_HASH": PIN,
+            "ADB_LOG": str(self.log),
             "POCKET_LOCAL_WAKE": "1", "QEMU": "1", "INVENTORY": "",
         }
         sha = root / "sha256sum"
-        sha.write_text('#!/bin/sh\nprintf "%s  -\\n" "$PIN"\n')
+        sha.write_text('#!/bin/sh\nprintf "%s  -\\n" "$LOCAL_HASH"\n')
         sha.chmod(0o755)
         adb = root / "adb"
         adb.write_text('''#!/bin/sh
@@ -30,7 +32,7 @@ case "$*" in
     "devices -l") printf '%s\\n' "$INVENTORY" ;;
     *"shell getprop ro.kernel.qemu") printf '%s\\n' "$QEMU" ;;
     *"shell -T "*) cat >/dev/null ;;
-    *"sha256sum "*) printf '%s  temporary\\n' "$PIN" ;;
+    *"sha256sum "*) printf '%s  temporary\\n' "$DEVICE_HASH" ;;
 esac
 ''')
         adb.chmod(0o755)
@@ -64,6 +66,20 @@ esac
         self.assertNotEqual(self.provision("emulator-5554", GITHUB_ACTIONS="true").returncode, 0)
         self.assertNotEqual(self.provision("192.0.2.1:5555", POCKET_PRIVATE_PHONE="1").returncode, 0)
         self.assertEqual(self.commands(), "")
+
+    def test_wrong_local_digest_rejects_before_device_access(self):
+        result = self.provision("emulator-5554", LOCAL_HASH=WRONG_HASH)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Not the pinned Spring pack", result.stderr)
+        self.assertEqual(self.commands(), "")
+
+    def test_wrong_device_digest_cleans_temp_file_without_installing(self):
+        result = self.provision("emulator-5554", DEVICE_HASH=WRONG_HASH)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Device transfer did not verify", result.stderr)
+        self.assertIn("sha256sum no_backup/spring.jck.part.", self.commands())
+        self.assertIn("rm -f no_backup/spring.jck.part.", self.commands())
+        self.assertNotIn(" mv ", self.commands())
 
 
 if __name__ == "__main__":

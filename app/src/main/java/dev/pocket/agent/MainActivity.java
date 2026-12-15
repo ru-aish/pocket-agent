@@ -1111,7 +1111,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
                 public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
                     String engine = engines[position]; getSharedPreferences("pocket-ui", 0).edit().putString("voiceEngine", engine).apply(); controls.removeAllViews();
                     if (engine.equals("groq")) { controls.addView(activityMeta("Whisper large v3 turbo · 16 kHz short recordings · review text before sending.")); controls.addView(button("Groq speech key", MainActivity.this::groqKeySettings)); }
-                    else if (engine.equals("deepgram")) { controls.addView(activityMeta("Uses the original live assistant pipeline, including interruption and spoken replies.")); controls.addView(button("Deepgram voice key", MainActivity.this::voiceKeySettings)); controls.addView(button("Enable Hey Jarvis", MainActivity.this::enableWakeWord)); controls.addView(button("Disable Hey Jarvis", () -> startService(new Intent(MainActivity.this, WakeWordService.class).setAction(WakeWordService.ACTION_DISABLE)))); }
+                    else if (engine.equals("deepgram")) { controls.addView(activityMeta("Uses the original live assistant pipeline, including interruption and spoken replies.")); controls.addView(button("Deepgram voice key", MainActivity.this::voiceKeySettings)); }
                     else if (engine.equals("codex")) {
                         try { JSONObject account = new CredentialStore(MainActivity.this).getVoiceCodex(); controls.addView(activityMeta(account.optString("accountId").isEmpty() ? "Voice account not connected" : "Protected ChatGPT voice account connected")); } catch (Exception unavailable) { controls.addView(activityMeta("Protected voice login is unavailable.")); }
                         controls.addView(button("Sign in to ChatGPT for voice", () -> { if (activeWork()) toast("Stop active work before changing voice login"); else signInAccount(true); }));
@@ -1119,6 +1119,9 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
                     } else controls.addView(activityMeta("Uses your installed speech recognizer. No Groq or Deepgram key is required."));
                 }
             });
+            body.addView(button("Enable Hey Jarvis", this::enableWakeWord));
+            body.addView(button("Disable Hey Jarvis", () ->
+                startService(new Intent(this, WakeWordService.class).setAction(WakeWordService.ACTION_DISABLE))));
             settingsRow(body, "Advanced voice controls", "Hybrid thresholds, calibration, account security & audio troubleshooting", () -> { showAllSettings = true; settings(); });
             settingsRow(body, "Default assistant", "Choose Pocket in Android settings", this::chooseAssistant);
         });

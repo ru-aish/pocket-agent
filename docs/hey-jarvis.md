@@ -5,6 +5,8 @@
 3. The final transcript goes straight to your active Pocket chat as **Hands-free** input. The main agent can reply, ask a spoken clarification, call tools or delegate just as it can for manual input. Normal tool permissions and confirmations still apply; there is no extra approval for the transcript itself. Only the current turn's response is spoken. A handoff can finish speaking before the worker completes, and its result arrives in chat rather than being read aloud later.
 4. The armed listener can work with Pocket in the background or on a locked phone, subject to Android and device limits. **The wake phrase does not identify you.** A nearby voice or false activation can start a real request, and nearby people may hear the answer. If you do not want that, choose **Stop listening** in the foreground notification. **Stop all** disables it as well. Stopping listening or playback does not recall a request already accepted by the main agent.
 
+A microphone interruption is retried twice while the original opt-in remains active. Revoked permissions or an invalid model stop listening immediately. If Android stops the Pocket process, reopen Pocket and enable Hey Jarvis again; the app does not silently reactivate the microphone after a restart.
+
 **Speech routes.** System speech uses Android's recognizer and phone text-to-speech. Groq Whisper sends the fresh command to Groq for transcription and uses the phone for text-to-speech. Selecting Codex for voice uses the Android recognizer and phone text-to-speech for a wake request; it does not start a Codex live call. Explicit Codex live calls are unchanged. Deepgram uses the existing Deepgram/Android voice path, with the selected speech recognition mode and native streamed speech output.
 
 ## Local detector and private Spring evaluation
@@ -40,7 +42,7 @@ app-private storage. Raw audio is never persisted. Reset removes the calibration
 
 ## Emulator verification
 
-The `voice-emulator.yml` workflow runs microphone-capture/replay and legacy model instrumentation on an Android emulator. The mobile UI workflow records a screen-only exercise with a scripted model, synthetic recognition and a test speech engine. These native tests verify session routing, that capture is closed before submission, and that playback starts before the stream ends. Private Spring pack parity is a separate test, not part of clean CI. These tests do not estimate wake accuracy on human speech or idle battery cost.
+The `voice-emulator.yml` workflow runs microphone-capture/replay and legacy model instrumentation on an Android emulator. The mobile UI workflow records a screen-only exercise with a scripted model, synthetic recognition and a test speech engine. These native tests verify session routing, that capture is closed before submission, and that playback starts before the stream ends. Clean CI invokes the Spring parity test, but it skips because no private pack is provisioned. These tests do not estimate wake accuracy on human speech or idle battery cost.
 
 `JarvisDeepgramTransportSmokeDeviceTest` optionally sends a PCM16 fixture to **real**
 Deepgram Flux when a Deepgram API key is already configured in the test emulator. This is a

@@ -96,15 +96,17 @@ tasks.matching { it.name == "mergeDevelopmentJniLibFolders" }.configureEach {
     dependsOn(extractNgrokArm64)
 }
 val verifyNoPrivateSpringPack = tasks.register("verifyNoPrivateSpringPack") {
-    val assets = fileTree("src") { include("**/assets/**") }
-    inputs.files(assets)
+    // Android can package assets, res/raw, and other source-set files.
+    val sources = fileTree("src")
+    inputs.files(sources)
     doLast {
-        assets.files.sorted().forEach { asset ->
-            val name = asset.name.lowercase()
-            val springHeader = asset.length() >= 4 &&
-                asset.inputStream().use { it.readNBytes(4).contentEquals(byteArrayOf(74, 67, 72, 49)) }
-            check(!name.contains(".jck") && !springHeader && asset.length() != 1_847_204L) {
-                "Private Spring model cannot be packaged: ${asset.relativeTo(projectDir)}"
+        sources.files.sorted().forEach { file ->
+            val name = file.name.lowercase()
+            val length = file.length()
+            val springHeader = length >= 4 &&
+                file.inputStream().use { it.readNBytes(4).contentEquals(byteArrayOf(74, 67, 72, 49)) }
+            check(!name.contains(".jck") && !springHeader && length != 1_847_204L) {
+                "Private Spring model cannot be packaged: ${file.relativeTo(projectDir)}"
             }
         }
     }

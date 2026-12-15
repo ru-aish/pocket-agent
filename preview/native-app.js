@@ -106,7 +106,12 @@ function openSettings(next='overview'){++navigationGeneration;dispose();dispose=
  if(provider!=='none'){dispose=mountConnection(body,{provider,getConfig:()=>({provider,model:model.value,reasoning:reasoning.value}),onModel:chosen=>{model.value=chosen.id;proof=chosen.supportedReasoningLevels;if(proof?.length&&!proof.includes(reasoning.value))reasoning.value=chosen.defaultReasoningLevel||proof[0];}});body.append(button('Save model & reasoning',async()=>{await api('/native/provider',{provider,model:model.value,reasoning:reasoning.value,preferredReasoning:reasoning.value,...(proof?{supportedReasoningLevels:proof}:{})});prefs.model=model.value;prefs.reasoning=reasoning.value;snapshot.preferences=prefs;modelPicker.update();note('Model settings saved.');},'settings-primary'));}else body.append(el('p','settings-native-note','Choose a provider to sign in or add its key.'));
  }else if(route==='voice'){
  heading(body,'A conversation, out loud.','Choose how Pocket hears you.');select(body,'Speech recognition',[['system','Android / system default'],['groq','Groq Whisper'],['deepgram','Deepgram / hybrid'],['codex','Codex live conversation']],prefs.stt,async value=>{await api('/native/preferences',{stt:value});prefs.stt=value;openSettings('voice');});
- const wakeToggle=toggle(group(body),'Hey Jarvis','Always-listening wake word · On this phone',prefs.wake,async enabled=>{wakeToggle.checked=!!prefs.wake;await api('/native/action',{action:enabled?'wake-on':'wake-off'});});wakeToggle.id='local-wake';
+ // The native service, not the request or dialog, owns this switch state.
+ const wakeToggle=toggle(group(body),'Hey Jarvis','Always-listening wake word · On this phone',prefs.wake,async enabled=>{
+   wakeToggle.checked=!!prefs.wake;
+   try{await api('/native/action',{action:enabled?'wake-on':'wake-off'});}
+   catch(error){wakeToggle.checked=!!prefs.wake;note(error.message);}
+ });wakeToggle.id='local-wake';
  if(prefs.stt==='groq'||prefs.stt==='deepgram')dispose=mountVoiceConnection(body,prefs.stt);
  else if(prefs.stt==='codex'){dispose=mountConnection(body,{provider:'codex-account',getConfig:()=>({}),onModel:()=>{},voiceOnly:true});body.append(button(snapshot.voiceActive?'Disconnect voice':'Start voice conversation',()=>api(snapshot.voiceActive?'/native/voice/stop':'/native/voice')));select(body,'Responses',[['text','Messages only'],['offer','Voice invitations allowed']],'text',mode=>api('/native/response',{mode}));}
  else body.append(el('p','settings-native-note','System speech needs no Deepgram or Groq key. Uses your installed Android speech recognizer.'));

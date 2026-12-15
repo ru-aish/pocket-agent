@@ -11,4 +11,11 @@ trap 'rm -r -- "$staging"' EXIT
 package="$root/app/src/main/java/dev/pocket/agent"
 javac --release 17 -d "$staging" "$package"/{WakeDetector,SpringDetector,Rs1Frontend,Rs1Gate,Rs1Layers}.java \
     "$root/scripts/tests/SpringDetectorCheck.java"
-java -cp "$staging" dev.pocket.agent.SpringDetectorCheck "$root/app/src/androidTest/assets" "$@"
+# Seed the positional arguments before expanding them, including on older Bash
+# versions that reject an empty positional expansion under nounset.
+if [[ $# -eq 1 ]]; then
+    set -- "$root/app/src/androidTest/assets" "$1"
+else
+    set -- "$root/app/src/androidTest/assets"
+fi
+java -cp "$staging" dev.pocket.agent.SpringDetectorCheck "$@"

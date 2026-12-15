@@ -56,9 +56,22 @@ public final class HandsFreeMainDeviceTest {
         AtomicReference<JSONObject> current = new AtomicReference<>(new JSONObject());
         AtomicReference<HandsFreeSpeech> voice = new AtomicReference<>();
         AtomicInteger endings = new AtomicInteger();
+        AtomicReference<String> voiceSession = new AtomicReference<>();
+        AtomicReference<String> endedSession = new AtomicReference<>();
+        AtomicReference<String> voiceDelta = new AtomicReference<>("");
         AgentService.Observer observer = event -> {
-            if ("state".equals(event.optString("type"))) current.set(event.optJSONObject("state"));
-            if ("voice_end".equals(event.optString("type"))) endings.incrementAndGet();
+            switch (event.optString("type")) {
+                case "state": current.set(event.optJSONObject("state")); break;
+                case "voice_delta":
+                    voiceSession.compareAndSet(null, event.optString("sessionId"));
+                    if (event.optString("sessionId").equals(voiceSession.get()))
+                        voiceDelta.getAndUpdate(text -> text + event.optString("text"));
+                    break;
+                case "voice_end":
+                    endedSession.set(event.optString("sessionId"));
+                    endings.incrementAndGet();
+                    break;
+            }
         };
         AgentService.observe(observer);
         String command = "Delegate delay=6000";
@@ -105,17 +118,20 @@ public final class HandsFreeMainDeviceTest {
                     s.start();
                 } catch (ReflectiveOperationException failure) { throw new AssertionError(failure); }
             });
-            waitFor(() -> speaker.count.get() != 0 && endings.get() == 1, "Expected spoken worker handoff");
-            assertTrue(speaker.text.contains("worker"));
-            int firstChunkCount = speaker.count.get();
-            boolean hasAnotherChunk = !speaker.text.contains("chat");
+            // This is the runtime's voice_delta acknowledgment at dispatch, not
+            // the scripted provider continuation (which remains in chat).
+            String handoff = "I’ve handed this to a worker. I’ll post the result in chat.";
+            waitFor(() -> speaker.count.get() == 1 && endings.get() == 1, "Expected spoken worker handoff");
+            assertNotNull(voiceSession.get());
+            assertFalse(voiceSession.get().isEmpty());
+            assertEquals(voiceSession.get(), endedSession.get());
+            assertEquals(handoff, voiceDelta.get());
+            assertEquals("I’ve handed this to a worker.", speaker.text.trim());
             String firstUtterance = speaker.utterance;
             test.runOnMainSync(() -> speaker.progress.onDone(firstUtterance));
-            if (hasAnotherChunk) {
-                waitFor(() -> speaker.count.get() > firstChunkCount, "Expected the rest of the spoken handoff");
-                test.runOnMainSync(() -> speaker.progress.onDone(speaker.utterance));
-            }
-            assertTrue(speaker.text.contains("chat"));
+            waitFor(() -> speaker.count.get() == 2, "Expected the rest of the spoken handoff");
+            assertEquals(handoff, speaker.text.trim());
+            test.runOnMainSync(() -> speaker.progress.onDone(speaker.utterance));
             int spokenChunks = speaker.count.get();
             waitFor(() -> !WakeWordService.busy() && WakeWordService.isListening(),
                 "Wake microphone should return after the spoken reply");
@@ -129,6 +145,7 @@ public final class HandsFreeMainDeviceTest {
                 && current.get().optJSONArray("messages").toString().contains("Worker finished: " + workerId),
                 "This worker's completion should appear in the fresh main chat");
             JSONArray messages = current.get().optJSONArray("messages");
+            assertTrue(messages.toString().contains("I delegated the task."));
             int hits = 0;
             for (int i=0; i<messages.length(); i++) {
                 JSONObject message = messages.optJSONObject(i);
