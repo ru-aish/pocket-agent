@@ -62,8 +62,13 @@ esac
         self.assertEqual(self.provision("OwnerPhone", **config, INVENTORY="OwnerPhone device usb:1-1 model:test").returncode, 0)
         self.assertIn("-s OwnerPhone shell run-as dev.pocket.agent.uipreview mv ", self.commands())
 
-    def test_ci_and_network_addresses_cannot_provision(self):
-        self.assertNotEqual(self.provision("emulator-5554", GITHUB_ACTIONS="true").returncode, 0)
+    def test_ci_markers_cannot_provision(self):
+        for marker in ("CI", "GITHUB_ACTIONS", "RUNNER_ENVIRONMENT", "GITLAB_CI", "JENKINS_URL", "BUILDKITE"):
+            with self.subTest(marker=marker):
+                self.assertNotEqual(self.provision("emulator-5554", **{marker: "true"}).returncode, 0)
+                self.assertEqual(self.commands(), "")
+
+    def test_network_addresses_cannot_provision(self):
         self.assertNotEqual(self.provision("192.0.2.1:5555", POCKET_PRIVATE_PHONE="1").returncode, 0)
         self.assertEqual(self.commands(), "")
 

@@ -83,7 +83,7 @@ The local-history implementation under development archives user/assistant text 
 
 Android can restrict or terminate the user-started service. Interrupted work is preserved as interrupted; side effects are not automatically replayed. Interactive device-code approval, release-build ARM64 execution, physical-phone battery/OEM behavior, and comparative resource measurements remain outstanding. Build success is not full runtime validation.
 
-**Hey Jarvis:** [Enable hands-free voice](docs/hey-jarvis.md) to send fresh commands to your active Pocket chat with its normal tools, workers and confirmations. The wake phrase is detected locally and does not verify who spoke. A nearby voice can trigger a request, including while locked if Android permissions and the device allow it. Locked wake on a physical phone has not been verified. Spring is a private preview evaluation, not a bundled model.
+**Hey Jarvis:** [Enable hands-free voice](docs/hey-jarvis.md) to send fresh commands to your active Pocket chat with its normal tools, workers and confirmations. Only wake detection runs locally; fresh command speech goes to the selected recognizer, which may be a cloud service such as Groq or Deepgram. The wake phrase is not authentication: a nearby voice can start a request and hear the reply, including while locked if Android and the device allow it. Locked wake on a physical phone has not been verified. Spring is a private preview evaluation, not a bundled model.
 
 ## Development
 

@@ -35,7 +35,7 @@ public final class WakeWordService extends Service {
     private static final Object CAPTURE_SLOT = new Object();
     private static volatile WakeWordService running;
     private static long generation;
-    private static int enrollment;
+    private static int enrollment; // Main looper only, like the wake route state.
     private static String pendingDeepgramStart;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable rearm = () -> { settling = false; listen(); };
@@ -48,8 +48,9 @@ public final class WakeWordService extends Service {
     private String engine, recipient;
     private boolean pause, settling;
     private final SharedPreferences.OnSharedPreferenceChangeListener preferences = (prefs, key) -> {
-        if (running == this && ("voiceEngine".equals(key) || "secret".equals(key) || "mode".equals(key)
-                || ("encrypted".equals(key) && !recipient.equals(mainRecipient(this)))))
+        if (running != this) return;
+        if ("encrypted".equals(key)) checkMainRecipient(this);
+        else if ("voiceEngine".equals(key) || "secret".equals(key) || "mode".equals(key))
             disableImmediately(this);
     };
     private final BroadcastReceiver notificationAvailability = new BroadcastReceiver() {
@@ -134,17 +135,21 @@ public final class WakeWordService extends Service {
         context.stopService(new Intent(context, WakeWordService.class));
     }
 
+    static void checkMainRecipient(Context context) {
+        WakeWordService owner = running;
+        if (owner != null && !owner.recipient.equals(mainRecipient(context))) {
+            disableImmediately(context);
+            android.widget.Toast.makeText(context,
+                "Hey Jarvis stopped because your main chat connection changed. Re-enable it in Voice settings.",
+                android.widget.Toast.LENGTH_LONG).show();
+        }
+    }
+
     static void pauseForConversation() {
         WakeWordService owner = running;
         if (owner == null) return;
         owner.pause = true;
-        Thread previous = owner.retire();
-        // Preserve existing manual-mic ownership contract. Wake handoff itself
-        // never joins the audio thread on the main looper.
-        if (previous != null && previous != Thread.currentThread()) {
-            try { previous.join(1000); }
-            catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
-        }
+        owner.retire();
     }
 
     static void retryListening() { if (running != null) running.listen(); }
@@ -152,10 +157,14 @@ public final class WakeWordService extends Service {
     static void resumeAfterConversation(Context context) {
         if (running != null) { running.pause = false; running.listen(); }
     }
-    static void pauseForEnrollment() { enrollment++; stopTurn(); pauseForConversation(); }
+    static void pauseForEnrollment() {
+        enrollment++;
+        stopTurn();
+        if (running != null) running.retire();
+    }
+
     static void resumeAfterEnrollment() {
-        if (enrollment > 0) enrollment--;
-        if (enrollment == 0 && running != null) resumeAfterConversation(running);
+        if (enrollment > 0 && --enrollment == 0) retryListening();
     }
 
     @Override public void onCreate() {
@@ -240,14 +249,15 @@ public final class WakeWordService extends Service {
         reader.start();
     }
 
-    private synchronized Thread retire() {
-        Thread previous = reader;
+    private synchronized void retire() {
+        // Invalidate any in-flight acquisition under the same lock as startRecording.
+        // Stop active recording before a manual handoff. The reader releases its
+        // record and detector on exit; the main looper does not wait for model I/O.
         reader = null;
         if (microphone != null) {
             try { microphone.stop(); } catch (RuntimeException ignored) { }
             microphone = null;
         }
-        return previous;
     }
 
     private void capture() {

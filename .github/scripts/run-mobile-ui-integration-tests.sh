@@ -15,6 +15,11 @@ recorder_job=
 recording=
 partial=
 recorder_log="$evidence/.hands-free-recorder.txt"
+# HandsFreeMainDeviceTest permits six 25s waits plus setup and teardown.
+# Reserve the end of the device capture window for stopping and finalizing.
+readonly recording_limit_s=180
+readonly finalize_reserve_s=8
+recording_deadline=0
 
 read_recorder_pid() {
   head -n 1 "$recorder_log" | tr -d '\r'
@@ -32,9 +37,11 @@ start_recording() {
   recording="/data/local/tmp/pocket-hands-free-$$-$RANDOM.mp4"
   # No remote backgrounding: adb remains attached to this exact screenrecord
   # and propagates its exit status. The PID stays the same across exec.
-  adb -s "$serial" shell "echo \$\$; exec screenrecord --size 720x1280 --time-limit 75 '$recording'" >"$recorder_log" 2>&1 &
+  local readiness_deadline=$(( SECONDS + 5 ))
+  recording_deadline=$(( SECONDS + recording_limit_s - finalize_reserve_s ))
+  adb -s "$serial" shell "echo \$\$; exec screenrecord --size 720x1280 --time-limit $recording_limit_s '$recording'" >"$recorder_log" 2>&1 &
   recorder_job=$!
-  for _ in {1..20}; do
+  while (( SECONDS < readiness_deadline )); do
     recorder=$(read_recorder_pid)
     if signal_recorder 0; then return 0; fi
     if ! kill -0 "$recorder_job" 2>/dev/null; then break; fi
@@ -134,10 +141,18 @@ for test in NativeUiDeviceTest ConversationHistoryDeviceTest ProviderProfilesDev
   log="$evidence/${test//#/_}.txt"
   test_failed=0
   record_started=0
+  instrument=(adb -s "$serial" shell am instrument -w -r -e class "dev.pocket.agent.$test" "$package.test/androidx.test.runner.AndroidJUnitRunner")
   if [[ "$test" == HandsFreeMainDeviceTest ]]; then
     if start_recording; then record_started=1; else test_failed=1; abort_recording; fi
+    remaining=$(( recording_deadline - SECONDS ))
+    if (( remaining > 0 )); then
+      instrument=(timeout --kill-after=2s "${remaining}s" "${instrument[@]}")
+    else
+      instrument=(false)
+      echo 'Recorded test deadline expired before instrumentation' >&2
+    fi
   fi
-  if ! adb -s "$serial" shell am instrument -w -r -e class "dev.pocket.agent.$test" "$package.test/androidx.test.runner.AndroidJUnitRunner" | tee "$log"; then test_failed=1; fi
+  if ! "${instrument[@]}" | tee "$log"; then test_failed=1; fi
   if ! grep -Eq 'OK \([0-9]+ tests?\)' "$log" || grep -Eq 'FAILURES|INSTRUMENTATION_FAILED|Process crashed' "$log"; then test_failed=1; fi
   if (( record_started )); then
     if ! finalize_recording; then

@@ -536,8 +536,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
         command(json("action", "inspect_worker", "conversationId", id));
     }
     private void command(JSONObject command) {
-        if ("configure".equals(command.optString("action")) && WakeWordService.enabled(this))
-            WakeWordService.disableImmediately(this);
+        if ("configure".equals(command.optString("action"))) WakeWordService.checkMainRecipient(this);
         Intent service = new Intent(this, AgentService.class).setAction(AgentService.ACTION_COMMAND).putExtra("command", command.toString());
         startForegroundService(service);
     }

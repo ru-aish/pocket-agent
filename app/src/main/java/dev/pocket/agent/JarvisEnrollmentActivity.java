@@ -225,7 +225,8 @@ public final class JarvisEnrollmentActivity extends Activity {
     }
 
     private void releaseEnrollmentPause() {
-        if(enrollmentPauseReleased.compareAndSet(false,true))WakeWordService.resumeAfterEnrollment();
+        if (enrollmentPauseReleased.compareAndSet(false, true))
+            runOnUiThread(WakeWordService::resumeAfterEnrollment);
     }
 
     @Override protected void onDestroy() {
