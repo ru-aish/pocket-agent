@@ -13,3 +13,5 @@ app/src/main/assets/runtime-manifest.json
 __pycache__/
 preview/.generated/
 .omo/
+*.jck
+*.jck.part*

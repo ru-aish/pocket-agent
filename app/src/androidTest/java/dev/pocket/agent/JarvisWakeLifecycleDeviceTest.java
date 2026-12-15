@@ -1,11 +1,13 @@
 package dev.pocket.agent;
 
 import android.Manifest;
-import android.app.Activity;
+import android.app.Instrumentation;
 import android.content.Context;
 import android.content.Intent;
+import android.os.SystemClock;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
+import java.util.function.BooleanSupplier;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import static org.junit.Assert.*;
@@ -13,32 +15,41 @@ import static org.junit.Assert.*;
 /** Real Android AudioRecord service lifecycle on an isolated emulator. */
 @RunWith(AndroidJUnit4.class)
 public final class JarvisWakeLifecycleDeviceTest {
-    @Test public void foregroundWakeMicrophoneRunsWithoutStartingNodeAgent() throws Exception {
-        Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
-        InstrumentationRegistry.getInstrumentation().getUiAutomation()
-            .grantRuntimePermission(context.getPackageName(), Manifest.permission.RECORD_AUDIO);
-        Activity activity = InstrumentationRegistry.getInstrumentation().startActivitySync(
-            new Intent(context, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-        boolean previous = WakeWordService.enabled(context);
+    private static void await(BooleanSupplier check) {
+        long deadline = SystemClock.elapsedRealtime() + 15_000;
+        while (!check.getAsBoolean() && SystemClock.elapsedRealtime() < deadline) SystemClock.sleep(75);
+        assertTrue(check.getAsBoolean());
+    }
+
+    @Test public void wakeNeedsFreshOptInAndReleasesMicrophoneOnStop() {
+        Instrumentation inst = InstrumentationRegistry.getInstrumentation();
+        Context app = inst.getTargetContext();
+        inst.getUiAutomation().grantRuntimePermission(app.getPackageName(), Manifest.permission.RECORD_AUDIO);
+        if (android.os.Build.VERSION.SDK_INT >= 33)
+            inst.getUiAutomation().grantRuntimePermission(app.getPackageName(), Manifest.permission.POST_NOTIFICATIONS);
+        MainActivity activity = (MainActivity)inst.startActivitySync(
+            new Intent(app, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
         try {
-            // Mimic Android's sticky service restoration; no external API key is needed.
-            assertTrue(context.getSharedPreferences("wakeword",Context.MODE_PRIVATE).edit()
-                .putBoolean("enabled",true).commit());
-            context.startForegroundService(new Intent(context,WakeWordService.class));
-            long deadline=System.currentTimeMillis()+15000;
-            while(!WakeWordService.isListening() && System.currentTimeMillis()<deadline)
-                Thread.sleep(100);
-            assertTrue("Wake-word microphone did not start",WakeWordService.isListening());
-            assertFalse("Node should remain dormant while waiting for wake phrase",AgentService.isRunning());
-            Thread.sleep(1300);
-            assertTrue("Idle wake-word microphone stopped unexpectedly",WakeWordService.isListening());
+            // An old sticky preference cannot rearm the mic without fresh opt-in.
+            app.getSharedPreferences("wakeword",Context.MODE_PRIVATE).edit().putBoolean("enabled",true).commit();
+            inst.runOnMainSync(() -> activity.startService(new Intent(activity, WakeWordService.class)));
+            inst.waitForIdleSync();
+            assertFalse(WakeWordService.isListening());
+            inst.runOnMainSync(() -> WakeWordService.arm(activity));
+            await(WakeWordService::isListening);
+            SystemClock.sleep(900);
+            assertTrue(WakeWordService.isListening());
+            inst.runOnMainSync(() -> WakeWordService.disableImmediately(app));
+            await(() -> !WakeWordService.enabled(app) && !WakeWordService.isListening());
+            SystemClock.sleep(900);
+            assertFalse(WakeWordService.isListening());
         } finally {
-            WakeWordService.disableImmediately(context);
-            context.stopService(new Intent(context,WakeWordService.class));
-            context.getSharedPreferences("wakeword",Context.MODE_PRIVATE).edit()
-                .putBoolean("enabled",previous).commit();
-            if (previous) context.startForegroundService(new Intent(context, WakeWordService.class));
-            activity.finish();
+            inst.runOnMainSync(() -> {
+                WakeWordService.disableImmediately(app);
+                app.stopService(new Intent(app, AgentService.class));
+                app.getSharedPreferences("wakeword",Context.MODE_PRIVATE).edit().remove("enabled").apply();
+                activity.finish();
+            });
         }
     }
 }

@@ -95,4 +95,18 @@ dependencies {
 tasks.matching { it.name == "mergeDevelopmentJniLibFolders" }.configureEach {
     dependsOn(extractNgrokArm64)
 }
-tasks.named("preBuild").configure { dependsOn(syncPocketUi) }
+val verifyNoPrivateSpringPack = tasks.register("verifyNoPrivateSpringPack") {
+    val assets = fileTree("src") { include("**/assets/**") }
+    inputs.files(assets)
+    doLast {
+        assets.files.sorted().forEach { asset ->
+            val name = asset.name.lowercase()
+            val springHeader = asset.length() >= 4 &&
+                asset.inputStream().use { it.readNBytes(4).contentEquals(byteArrayOf(74, 67, 72, 49)) }
+            check(!name.contains(".jck") && !springHeader && asset.length() != 1_847_204L) {
+                "Private Spring model cannot be packaged: ${asset.relativeTo(projectDir)}"
+            }
+        }
+    }
+}
+tasks.named("preBuild").configure { dependsOn(syncPocketUi, verifyNoPrivateSpringPack) }

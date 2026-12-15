@@ -26,6 +26,7 @@ public final class AgentService extends Service {
     private static volatile AgentService instance;
     private final Handler main = new Handler(Looper.getMainLooper());
     private RuntimeHost host;
+    private String mainThreadId = "";
     private RuntimeOwner runtimeLease;
     private volatile boolean stopping;
     private java.util.concurrent.CompletableFuture<Void> startup;
@@ -42,6 +43,9 @@ public final class AgentService extends Service {
         if (Build.VERSION.SDK_INT >= 34) startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
         else startForeground(1, notification);
         runtimeLease=RuntimeOwner.acquire(this); host=runtimeLease.host; startup=runtimeLease.ready;
+        startup.thenCompose(ignored -> stopping
+            ? java.util.concurrent.CompletableFuture.completedFuture(null)
+            : host.dispatch(Json.obj("action", "state")));
     }
     private Notification notification() {
         PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class), PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
@@ -58,7 +62,6 @@ public final class AgentService extends Service {
             AutonomyStore.requestEnabled(this,false,error->Log.w("PocketAgent","Could not persist automation pause",error));
             if(host!=null)host.dispatch(Json.obj("action","stop_all"));
             WakeWordService.disableImmediately(this);
-            stopService(new Intent(this, WakeWordService.class));
             stopService(new Intent(this, VoiceListeningService.class));
             stopService(new Intent(this, SubscriptionVoiceService.class));
             stopSelf(); return START_NOT_STICKY;
@@ -74,6 +77,10 @@ public final class AgentService extends Service {
             try {
                 if(host!=null&&host.terminalFailure())startup=host.recover();
                 JSONObject command = new JSONObject(value == null ? "{}" : value);
+                if (command.has("handsFreeThreadId")) throw new IllegalArgumentException("Not a native wake request");
+                String action = command.optString("action");
+                if ("open_main".equals(action) || "new_main".equals(action) || "stop_main".equals(action))
+                    WakeWordService.stopTurn();
                 String voiceSessionId = command.optString("voiceSessionId", "");
                 startup.thenCompose(ignored -> host.dispatch(command)).whenComplete((response, failure) -> {
                     if (failure == null && response != null && response.optBoolean("ok")) return;
@@ -95,6 +102,36 @@ public final class AgentService extends Service {
         }
         return START_NOT_STICKY;
     }
+    static String wakeThread() {
+        AgentService service = instance;
+        return service != null && !service.stopping ? service.mainThreadId : "";
+    }
+
+    // Use the ordinary main voice command; only a live native wake can supply the
+    // capture-time chat binding. Cancellation does not stop already accepted work.
+    static void submitHandsFree(WakeWordService.WakeRequest wake, String session, String text) {
+        AgentService service = instance;
+        if (!wake.active()) return;
+        if (service == null || service.stopping || service.startup == null) {
+            wake.complete("Pocket is not ready. Try again.");
+            return;
+        }
+        service.startup.whenComplete((ignored, failure) -> service.main.post(() -> {
+            if (!wake.active()) return;
+            if (failure != null || service != instance || service.stopping
+                    || !wake.threadId.equals(service.mainThreadId)) {
+                wake.complete("Pocket or the active chat changed. Try again.");
+                return;
+            }
+            service.host.dispatch(Json.obj("action", "send", "inputSource", "voice",
+                "handsFreeThreadId", wake.threadId, "voiceSessionId", session, "text", text))
+                .whenComplete((response, error) -> service.main.post(() -> {
+                    if (wake.active() && (error != null || response == null || !response.optBoolean("ok")))
+                        wake.complete("Pocket could not accept the request. Check chat and try again.");
+                }));
+        }));
+    }
+
     static void reportVoiceFailure(Context context, String id, String reason) {
         try {
             JSONObject event = new JSONObject().put("type", "voice_delivery_error")
@@ -128,6 +165,10 @@ public final class AgentService extends Service {
     private void publish(JSONObject event) {
         main.post(() -> {
             if (stopping && "voice_announce".equals(event.optString("type"))) return;
+            if ("state".equals(event.optString("type"))) {
+                JSONObject state = event.optJSONObject("state");
+                if (state != null) mainThreadId = state.optString("mainThreadId");
+            }
             if ("voice_announce".equals(event.optString("type"))) {
                 try {
                     VoiceAnnouncement request = VoiceAnnouncement.fromEvent(event);

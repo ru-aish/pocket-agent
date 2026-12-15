@@ -3,6 +3,13 @@ package dev.pocket.agent;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.media.MediaRecorder;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.util.Arrays;
+import java.util.function.DoubleSupplier;
 
 /** Wake-word tuning is independent from the Deepgram/provider credentials. */
 final class WakeWordSettings {
@@ -14,6 +21,80 @@ final class WakeWordSettings {
     private static final String PREFS = "wakeword";
     private static final String THRESHOLD_KEY = "threshold_percent";
     private static final String AUDIO_SOURCE_KEY = "audio_source";
+    private static final String PREVIEW_PACKAGE = "dev.pocket.agent.uipreview";
+
+    static File springPack(Context context) {
+        return new File(context.getNoBackupFilesDir(), "spring.jck");
+    }
+
+    static boolean springSelected(Context context) {
+        // A regular debug install, private-phone APK or signed release cannot
+        // activate the evaluation detector. The pack is never an app asset.
+        return BuildConfig.DEBUG && PREVIEW_PACKAGE.equals(context.getPackageName())
+            && Files.exists(springPack(context).toPath(), LinkOption.NOFOLLOW_LINKS);
+    }
+
+    static WakeDetector open(Context context, DoubleSupplier threshold) throws Exception {
+        if (springSelected(context)) {
+            File file = springPack(context);
+            if (!Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)
+                    || file.length() != SpringDetector.PACK_SIZE)
+                throw new IOException("Invalid private Spring pack");
+            // Verify the complete pinned file from the same stream we parse.
+            // No corrupt-pack fallback to a detector the user did not choose.
+            try (FileInputStream stream = new FileInputStream(file)) {
+                return new SpringDetector(stream);
+            }
+        }
+        JarvisProfile.Profile profile = JarvisProfile.read(context);
+        return new LegacyDetector(new JarvisDetector(context), profile, threshold);
+    }
+
+    private static final class LegacyDetector implements WakeDetector {
+        private final JarvisDetector engine;
+        private final JarvisProfile.Profile profile;
+        private final DoubleSupplier threshold;
+        private final short[] frame = new short[JarvisDetector.FRAME_SAMPLES];
+        private int filled;
+        private boolean closed;
+
+        LegacyDetector(JarvisDetector engine, JarvisProfile.Profile profile, DoubleSupplier threshold) {
+            this.engine = engine;
+            this.profile = profile;
+            this.threshold = threshold;
+        }
+
+        @Override public boolean accept(short[] pcm, int count) throws Exception {
+            if (closed) throw new IllegalStateException("Detector closed");
+            if (count < 0 || count > pcm.length) throw new IllegalArgumentException("Invalid PCM length");
+            boolean matched = false;
+            for (int offset = 0; offset < count; ) {
+                int take = Math.min(frame.length - filled, count - offset);
+                System.arraycopy(pcm, offset, frame, filled, take);
+                filled += take;
+                offset += take;
+                if (filled == frame.length) {
+                    try {
+                        float score = engine.process(frame);
+                        if (profile != null) score = profile.adjust(engine.featureSnapshot(), score);
+                        matched |= score >= threshold.getAsDouble();
+                    } finally {
+                        Arrays.fill(frame, (short) 0);
+                        filled = 0;
+                    }
+                }
+            }
+            return matched;
+        }
+
+        @Override public void close() throws Exception {
+            if (closed) return;
+            closed = true;
+            Arrays.fill(frame, (short) 0);
+            filled = 0;
+            engine.close();
+        }
+    }
 
     static int thresholdPercent(Context context) {
         int value = prefs(context).getInt(THRESHOLD_KEY, DEFAULT_PERCENT);

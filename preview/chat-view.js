@@ -1,3 +1,19 @@
+// A display label derived from delivery metadata, never from transcript text.
+export function updateMessageOrigin(article,item) {
+  const existing=article.querySelector('.message-origin');
+  if(item.role!=='user'||item.inputSource!=='hands-free'){
+    if(!existing)return false;
+    existing.remove();
+    return true;
+  }
+  if(existing)return false;
+  const label=document.createElement('p');
+  label.className='message-origin';
+  label.textContent='Hands-free';
+  article.insertBefore(label,article.querySelector('.message-body'));
+  return true;
+}
+
 export function reconcileMessages(parent,items,label='Assistant') {
   let changed=false;
   for(const child of [...parent.children])if(!child.matches('article.message')||!child.querySelector('.message-body')){child.remove();changed=true;}
@@ -7,6 +23,7 @@ export function reconcileMessages(parent,items,label='Assistant') {
     const role=item.role==='user'?'You':label,text=item.text||item.content||'';
     article.dataset.role=item.role;
     if(article.firstElementChild.textContent!==role)article.firstElementChild.textContent=role;
+    if(updateMessageOrigin(article,item))changed=true;
     if(article.querySelector('.message-body').textContent!==text){article.querySelector('.message-body').textContent=text;changed=true;}
   });
   while(parent.children.length>items.length){parent.lastElementChild.remove();changed=true;}

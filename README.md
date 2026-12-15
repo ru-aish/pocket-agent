@@ -83,6 +83,8 @@ The local-history implementation under development archives user/assistant text 
 
 Android can restrict or terminate the user-started service. Interrupted work is preserved as interrupted; side effects are not automatically replayed. Interactive device-code approval, release-build ARM64 execution, physical-phone battery/OEM behavior, and comparative resource measurements remain outstanding. Build success is not full runtime validation.
 
+**Hey Jarvis:** [Enable hands-free voice](docs/hey-jarvis.md) to send fresh commands to your active Pocket chat with its normal tools, workers and confirmations. The wake phrase is detected locally and does not verify who spoke; a nearby voice can trigger a request even while the phone is locked. Spring is a private preview evaluation, not a bundled model.
+
 ## Development
 
 For the latest test build from `main`, open the [**Development prerelease**](https://github.com/ru-aish/pocket-agent/releases/tag/development) and expand **Assets**. Download **`Pocket-Agent-development-arm64.apk`** for an ARM64 phone, `Pocket-Agent-development-x86_64.apk` for an emulator, or `Pocket-Agent-development-universal.apk` if unsure. The [Scheduled development APK workflow](https://github.com/ru-aish/pocket-agent/actions/workflows/development-apk.yml) checks every three hours and only builds when `main` differs from the last successfully published development build. See [development build downloads and schedule](docs/DEVELOPMENT_APK.md#downloads-and-schedule) for details.

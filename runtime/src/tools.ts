@@ -249,7 +249,7 @@ export function sendMessageTool(host:any,owner:string):any {
   };
 }
 
-export function subagentTool(app:any,parent?:any):any {
+export function subagentTool(app:any,parent?:any,ownsHandsFreeSpeech=false):any {
   const owner=()=>parent?{conversation:parent,generation:parent.requireCurrentGeneration()}:undefined;
   return {name:'subagent',label:'Subagent',description:'Use action=models to discover provider models and their supportedReasoningLevels. Specify a listed model in spawns[].model and an optional spawns[].reasoning for an independent worker. Omitting model inherits the main model; omitting reasoning inherits the caller reasoning effort. Delegate asynchronously. spawn returns immediately. End your turn and remain available; host delivers completion. inspect does not collect. join collects; use only for explicit dependencies. resume requires the initiator collection receipt. Tools are inherited by children.',parameters:MobileSubagentParams,
     execute:async(id:string,params:any,signal?:AbortSignal)=>{
@@ -309,6 +309,8 @@ export function subagentTool(app:any,parent?:any):any {
         }
       }
       app.save();app.publish();
+      if(ownsHandsFreeSpeech&&(action==='spawn'||action==='resume'))
+        app.finishHandsFreeSpeechOnDispatch(results.filter(start=>start.ok&&start.conversationId).length);
       return toolResult({action,results});
     },
   };
