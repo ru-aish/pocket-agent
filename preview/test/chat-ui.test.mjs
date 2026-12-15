@@ -19,6 +19,25 @@ test('archive controls are replaced when restoring the live conversation',async(
  assert.equal(list.children.length,2);assert.deepEqual([...list.querySelectorAll('.message-body')].map(n=>n.textContent),['Live question','Live answer']);
  assert.equal(list.querySelector('button'),null);
 });
+test('hands-free labels use native origin in live and archived messages, never matching text',async()=>{
+ const document=dom(),{reconcileMessages,updateMessageOrigin}=await import('../chat-view.js');
+ const list=document.querySelector('#messages'),text='Hands-free: explain this.';
+ const typed={role:'user',text},spoken={...typed,inputSource:'voice'},wake={...typed,inputSource:'hands-free'};
+ assert.equal(reconcileMessages(list,[typed,spoken,wake]),true);
+ assert.deepEqual([...list.querySelectorAll('.message-body')].map(n=>n.textContent),[text,text,text]);
+ assert.equal(list.querySelectorAll('.message-origin').length,1);
+ assert.equal(list.children[2].querySelector('.message-origin').textContent,'Hands-free');
+ assert.equal(reconcileMessages(list,[typed,spoken,wake]),false);
+ // An archive row adopts the same visible label without changing the copied transcript.
+ const archive=document.createElement('article');
+ archive.innerHTML='<h2>You</h2><p class="message-body">Archive</p>';
+ assert.equal(updateMessageOrigin(archive,wake),true);
+ assert.equal(archive.querySelector('.message-origin').textContent,'Hands-free');
+ assert.equal(archive.querySelector('.message-body').textContent,'Archive');
+ // Reconciliation also clears a reused bubble when ordinary input takes its place.
+ assert.equal(reconcileMessages(list,[typed,spoken,typed]),true);
+ assert.equal(list.querySelector('.message-origin'),null);
+});
 test('picker keeps a newer dialog open after an older save completes and retains preferred effort',async()=>{
  const document=dom(),{mountModelPicker}=await import('../model-picker.js');
  const gate=Promise.withResolvers(),saved=[];let config={provider:'codex-account',model:'limited',reasoning:'low',preferredReasoning:'high'};

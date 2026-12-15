@@ -95,4 +95,20 @@ dependencies {
 tasks.matching { it.name == "mergeDevelopmentJniLibFolders" }.configureEach {
     dependsOn(extractNgrokArm64)
 }
-tasks.named("preBuild").configure { dependsOn(syncPocketUi) }
+val verifyNoPrivateSpringPack = tasks.register("verifyNoPrivateSpringPack") {
+    // Android can package assets, res/raw, and other source-set files.
+    val sources = fileTree("src")
+    inputs.files(sources)
+    doLast {
+        sources.files.sorted().forEach { file ->
+            val name = file.name.lowercase()
+            val length = file.length()
+            val springHeader = length >= 4 &&
+                file.inputStream().use { it.readNBytes(4).contentEquals(byteArrayOf(74, 67, 72, 49)) }
+            check(!name.contains(".jck") && !springHeader && length != 1_847_204L) {
+                "Private Spring model cannot be packaged: ${file.relativeTo(projectDir)}"
+            }
+        }
+    }
+}
+tasks.named("preBuild").configure { dependsOn(syncPocketUi, verifyNoPrivateSpringPack) }

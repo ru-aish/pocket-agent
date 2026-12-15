@@ -270,8 +270,13 @@ public final class SubscriptionVoiceActivationDeviceTest {
             if (Build.VERSION.SDK_INT >= 33)
                 InstrumentationRegistry.getInstrumentation().getUiAutomation()
                         .grantRuntimePermission(ctx.getPackageName(), Manifest.permission.POST_NOTIFICATIONS);
+            // The preceding permission test can leave Android's permission
+            // Activity in this app task after its MainActivity finishes.
+            // Create a fresh task; merely bringing the old one forward does
+            // not produce a MainActivity for startActivitySync to return.
             Activity activity = InstrumentationRegistry.getInstrumentation().startActivitySync(
-                    new Intent(ctx, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                    new Intent(ctx, MainActivity.class)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
             try {
                 WebView webView = findWebView(activity.getWindow().getDecorView());
                 assertNotNull("Main chat WebView must be present", webView);

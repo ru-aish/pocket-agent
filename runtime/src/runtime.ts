@@ -69,6 +69,10 @@ export class PocketRuntime {
   private totalStarts=0;
   private deliveryTransaction=false;
   private speakingTurn:string|null=null;
+  private handsFreeTurn=false;
+  private voiceTextEmitted=false;
+  private voiceMessageTextEmitted=false;
+  private readonly handsFreeSessions=new Set<string>();
   private observationPending:string[]=[];
   private observing=false;
   private observerSession?:MobileSession;
@@ -128,9 +132,9 @@ export class PocketRuntime {
     if(this.config.mode==='codex-account')delete this.config.endpoint;
     this.context={cwd:'.',model:modelFor(this.config,this.credentials),modelRegistry:{}};
     const savedInbox=Array.isArray(saved.inbox)?saved.inbox:[];
-    this.inbox=freshMainRequested?[]:savedInbox;
+    this.inbox=freshMainRequested?[]:savedInbox.filter((item:any)=>item?.inputSource!=='hands-free');
     this.delivered=new Set(saved.delivered??[]);this.mainTurns=freshMainRequested?0:(saved.mainTurns??0);
-    this.mainInterrupted=freshMainRequested?false:Boolean(saved.busy);
+    this.mainInterrupted=freshMainRequested?false:Boolean(saved.busy||saved.mainInterrupted);
     this.mainPaused=freshMainRequested?false:Boolean(saved.mainPaused);
     this.totalStarts=saved.totalStarts??0;
     this.observationPending=freshMainRequested?[]:(Array.isArray(saved.observationPending)?saved.observationPending.filter((x:any)=>typeof x==='string').slice(0,6):[]);
@@ -229,7 +233,7 @@ export class PocketRuntime {
   private configureSessionTools(session:MobileSession,parent?:any):void {
     const grant=parent?.requestedConfig.tools??parent?.definition.tools;
     const remote=(!grant||this.mcp.toolNames.some(name=>grant.includes(name)))?this.mcp.tools.filter(tool=>!grant||grant.includes(tool.name)):[];
-    session.agent.state.tools=[...autonomyTools(this,session.owner,grant).filter(tool=>tool.name!=='notify_user'||this.autonomyOwner(session.owner).startsWith('auto:')),...nativeTools(this,session.owner,grant),...memoryTools(this,session.owner,grant),...(!grant||grant.includes('send_message')?[sendMessageTool(this,session.owner)]:[]),...(!grant||grant.includes('request_voice_conversation')?[requestVoiceConversationTool(this,session.owner)]:[]),...(!grant||grant.includes('subagent')?[subagentTool(this,parent)]:[]),...remote];
+    session.agent.state.tools=[...autonomyTools(this,session.owner,grant).filter(tool=>tool.name!=='notify_user'||this.autonomyOwner(session.owner).startsWith('auto:')),...nativeTools(this,session.owner,grant),...memoryTools(this,session.owner,grant),...(!grant||grant.includes('send_message')?[sendMessageTool(this,session.owner)]:[]),...(!grant||grant.includes('request_voice_conversation')?[requestVoiceConversationTool(this,session.owner)]:[]),...(!grant||grant.includes('subagent')?[subagentTool(this,parent,session.owner==='main')]:[]),...remote];
   }
   private async refreshMcpTools():Promise<any[]> {
     try {
@@ -265,8 +269,12 @@ export class PocketRuntime {
       if(event.type==='agent_end')session.dropPriorImages();
       if(event.type==='tool_execution_start')this.emit({type:'log',owner,tool:event.toolName,message:'Tool started'});
       if(event.type==='tool_execution_end')this.emit({type:'log',owner,tool:event.toolName,message:event.isError?'Tool failed':'Tool finished'});
+      if(owner==='main'&&this.speakingTurn&&event.type==='message_start'&&event.message.role==='assistant')
+        this.voiceMessageTextEmitted=false;
       if(owner==='main' && this.speakingTurn && event.type==='message_update' && event.assistantMessageEvent.type==='text_delta') {
-        this.emit({type:'voice_delta',sessionId:this.speakingTurn,text:event.assistantMessageEvent.delta});
+        const text=event.assistantMessageEvent.delta;
+        if(text.trim())this.voiceTextEmitted=this.voiceMessageTextEmitted=true;
+        this.emit({type:'voice_delta',sessionId:this.speakingTurn,text});
       }
     });
     return session;
@@ -294,7 +302,10 @@ export class PocketRuntime {
     if(messages[0]?.role!=='system')throw Error('Memory injection requires a system transcript');
     const latestUser:any=messages.findLast((message:any)=>message.role==='user');
     const sourceLabel=owner==='main'&&latestUser?.inputSource?'\nCurrent user input source: '+latestUser.inputSource+'. Voice input is transcribed speech; typed input was written by the user.':'';
-    const prompt=composePrompt(initial,this.personalInstructions)+'\n'+MEMORY_GUIDANCE+(owner==='main'?this.responsePreferenceGuidance():'')+sourceLabel;
+    const handsFreeGuidance=owner==='main'&&this.handsFreeTurn
+      ?'\nThe user spoke hands-free. Ask a brief spoken clarification if the transcript or intent is unclear. Otherwise handle the request normally with normal tools and confirmations. Keep spoken responses brief; do not read out chat or tool logs. Delegate substantial work asynchronously; the host ends speech on successful dispatch and delivers completions in chat.'
+      :'';
+    const prompt=composePrompt(initial,this.personalInstructions)+'\n'+MEMORY_GUIDANCE+(owner==='main'?this.responsePreferenceGuidance():'')+sourceLabel+handsFreeGuidance;
     session.agent.state.messages=[{...messages[0],content:prompt+recallBlock(this,owner,query,session.agent.state.tools.map((tool:any)=>tool.name))},...messages.slice(1)];
   }
   private responsePreferenceGuidance():string {
@@ -408,7 +419,7 @@ export class PocketRuntime {
         this.deliveryTransaction=true;
         const item=this.inbox.shift();
         const previousMessages=this.main.agent.state.messages;
-        const previousTurns=this.mainTurns,previousInterrupted=this.mainInterrupted,previousSpeaking=this.speakingTurn;
+        const previousTurns=this.mainTurns;
         let completion:any,receiptBefore:any,deliveredAdded=false;
         let prompt=item.text;
         if(item.type==='completion') {
@@ -417,16 +428,20 @@ export class PocketRuntime {
           prompt=`[Worker completion] ${item.conversationId} generation ${item.generation}: ${JSON.stringify(g.state)}`;
           deliveredAdded=!this.delivered.has(item.key);this.delivered.add(item.key);c.markCollected(g,'model');
         }
-        this.busy=true;this.mainInterrupted=false;this.lastError=null;this.mainTurns++;
+        this.busy=true;this.lastError=null;this.mainTurns++;
         this.speakingTurn=typeof item.voiceSessionId==='string'&&/^[a-f0-9-]{36}$/.test(item.voiceSessionId)?item.voiceSessionId:null;
-        this.main.agent.state.messages=[...this.main.messages,{role:'user',content:[{type:'text',text:prompt}],timestamp:Date.now(),...(item.type==='user'?{inputSource:item.inputSource==='voice'?'voice':'typed'}:{})}];
+        this.handsFreeTurn=item.type==='user'&&item.inputSource==='hands-free';
+        this.voiceTextEmitted=this.voiceMessageTextEmitted=false;
+        this.main.agent.state.messages=[...this.main.messages,{role:'user',content:[{type:'text',text:prompt}],timestamp:Date.now(),...(item.type==='user'?{inputSource:this.handsFreeTurn?'hands-free':item.inputSource==='voice'?'voice':'typed'}:{})}];
         this.injectMemory(this.main,'main',prompt);
         // Never begin inference until queue removal, transcript delivery and the exact
         // completion receipt are durably committed together.
         if(!this.save()) {
           this.main.agent.state.messages=previousMessages;
-          this.mainTurns=previousTurns;this.mainInterrupted=previousInterrupted;this.speakingTurn=previousSpeaking;
-          this.busy=false;this.inbox.unshift(item);
+          this.mainTurns=previousTurns;this.speakingTurn=null;
+          this.busy=false;
+          if(this.handsFreeTurn)this.emit({type:'voice_error',sessionId:item.voiceSessionId,error:'Could not save this voice request'});
+          else this.inbox.unshift(item);
           if(deliveredAdded)this.delivered.delete(item.key);
           if(completion)(completion.g.receipts as any).model=receiptBefore;
           this.deliveryTransaction=false;
@@ -434,21 +449,38 @@ export class PocketRuntime {
           break;
         }
         this.deliveryTransaction=false;
-        this.publish();const pending=this.main.continue();
+        this.publish();
         try {
-          await pending;
+          await this.main.continue();
           const last=this.main.messages.at(-1);
           if(last?.role==='assistant'&&last.stopReason==='error')this.reportError(last.errorMessage??'Provider request failed');
-          else if(item.type==='user'&&typeof item.text==='string')this.queueObservation(item.text);
+          else if(this.handsFreeTurn&&this.speakingTurn&&!this.voiceMessageTextEmitted&&last?.role==='assistant'
+              &&(last.stopReason==='stop'||last.stopReason==='length')) {
+            // Some providers return a complete output item without a delta.
+            const finalText=messageText(last);
+            if(finalText.trim())this.emit({type:'voice_delta',sessionId:this.speakingTurn,text:(this.voiceTextEmitted?'\n':'')+finalText});
+          } else if(!this.handsFreeTurn&&item.type==='user'&&typeof item.text==='string')this.queueObservation(item.text);
         }catch(e){this.reportError(e);}
         finally {
-          if(this.speakingTurn)this.emit({type:'voice_end',sessionId:this.speakingTurn});
+          const sessionId=this.speakingTurn;
           this.speakingTurn=null;
-          this.busy=false;this.dropPriorImages('main');this.releaseScreen('main');this.save();this.publish();void this.observePending();
+          this.handsFreeTurn=false;
+          this.busy=false;this.dropPriorImages('main');this.releaseScreen('main');this.save();this.publish();
+          if(sessionId)this.emit({type:'voice_end',sessionId});
+          void this.observePending();
         }
       }
     } catch(e){this.reportError(e);}
-    finally {this.deliveryTransaction=false;this.pumping=false;this.publish();}
+    finally {this.handsFreeTurn=false;this.deliveryTransaction=false;this.pumping=false;this.publish();}
+  }
+  finishHandsFreeSpeechOnDispatch(workerCount:number):void {
+    if(!this.handsFreeTurn||!this.speakingTurn||workerCount<1)return;
+    // Close only the spoken channel, not the Pi turn, tools or worker.
+    const sessionId=this.speakingTurn;
+    this.speakingTurn=null;
+    if(!this.voiceTextEmitted)
+      this.emit({type:'voice_delta',sessionId,text:workerCount===1?"I’ve handed this to a worker. I’ll post the result in chat.":"I’ve handed this to workers. I’ll post the results in chat."});
+    this.emit({type:'voice_end',sessionId});
   }
   private devTools?:any[];
   debugToolList():any[] {
@@ -557,6 +589,26 @@ export class PocketRuntime {
       } else if(cmd.action==='prepare_shutdown') {
         void this.prepareShutdown();
       } else if(cmd.action==='send') {
+        // A wake transcript is pinned to the active chat captured before dictation.
+        const handsFree=cmd.handsFreeThreadId!==undefined;
+        if(handsFree&&(cmd.handsFreeThreadId!==this.mainThreadId||cmd.inputSource!=='voice'||cmd.conversationId!==undefined
+            ||typeof cmd.voiceSessionId!=='string'||!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(cmd.voiceSessionId)
+            ||this.handsFreeSessions.has(cmd.voiceSessionId)))
+          throw Error('Hands-free request is no longer valid for this chat');
+        if(handsFree) {
+          // The Node handler may execute after the settings write but before its
+          // configure command. Check the durable recipient at acceptance as well
+          // as the credentials actually loaded in this agent.
+          const revision=cmd.handsFreeProviderRevision;
+          let currentRevision:unknown;
+          try {currentRevision=this.call('credentials.get',{})?.providerRevision;} catch {}
+          if(typeof revision!=='string'||!revision||revision!==this.credentials.providerRevision||revision!==currentRevision)
+            return JSON.stringify({ok:false,code:'wake_provider_changed',error:'Main agent connection changed; re-enable hands-free voice'});
+        }
+        if(handsFree&&(this.mainPaused||this.mainInterrupted))
+          return JSON.stringify({ok:false,code:'wake_paused',error:'Send a message in chat to resume Pocket'});
+        if(handsFree&&(this.busy||this.inbox.length||this.stoppingAll))
+          throw Error('Pocket is already working; try again when ready');
         this.titleRequest?.abort();
         if(typeof cmd.text!=='string'||!cmd.text.trim()||cmd.text.length>50000)throw new Error('Message must contain 1..50000 characters');
         if(cmd.inputSource!==undefined&&!['typed','voice'].includes(cmd.inputSource))throw Error('Input source must be typed or voice');
@@ -564,15 +616,21 @@ export class PocketRuntime {
         if(!cmd.conversationId&&this.main.full())throw new Error('Main conversation is at the mobile context limit; history and pending results were retained');
         if(cmd.conversationId) void this.sendWorker(cmd.conversationId,cmd.text).catch(this.reportError);
         else {
-          const previousPaused=this.mainPaused;
+          const previousPaused=this.mainPaused,previousInterrupted=this.mainInterrupted;
           this.mainPaused=false;
+          // A restored queue or worker completion must not silently resume wake input.
+          if(!handsFree)this.mainInterrupted=false;
           const voiceSessionId=typeof cmd.voiceSessionId==='string'&&/^[a-f0-9-]{36}$/.test(cmd.voiceSessionId)?cmd.voiceSessionId:undefined;
-          const queued={type:'user',text:cmd.text,inputSource:cmd.inputSource??'typed',...(voiceSessionId?{voiceSessionId}:{})};
+          const queued={type:'user',text:cmd.text,inputSource:handsFree?'hands-free':cmd.inputSource??'typed',...(voiceSessionId?{voiceSessionId}:{})};
           this.inbox.push(queued);
           if(!this.save()) {
             if(this.inbox.at(-1)===queued)this.inbox.pop();
-            this.mainPaused=previousPaused;
+            this.mainPaused=previousPaused;this.mainInterrupted=previousInterrupted;
             throw new Error('Could not durably queue the message');
+          }
+          if(handsFree) {
+            this.handsFreeSessions.add(cmd.voiceSessionId);
+            if(this.handsFreeSessions.size>64)this.handsFreeSessions.delete(this.handsFreeSessions.values().next().value!);
           }
           queueMicrotask(()=>void this.pump());
         }
@@ -695,7 +753,7 @@ export class PocketRuntime {
           const archived=this.call('history.resume_main',{threadId:cmd.threadId});
           if(!Array.isArray(archived?.messages)||!archived.messages.length)throw new Error('Saved conversation is unavailable');
           const model=modelFor(this.config,this.credentials);
-          const restored=archived.messages.map((message:{role:string,text:string,timestamp:number})=>message.role==='user'?{role:'user',content:message.text,timestamp:message.timestamp}:{role:'assistant',content:[{type:'text',text:message.text}],api:model.api,provider:model.provider,model:model.id,stopReason:'stop',timestamp:message.timestamp,usage:{input:0,output:0,cacheRead:0,cacheWrite:0,totalTokens:0,cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}}});
+          const restored=archived.messages.map((message:{role:string,text:string,timestamp:number,inputSource?:string})=>message.role==='user'?{role:'user',content:message.text,timestamp:message.timestamp,...(message.inputSource==='hands-free'?{inputSource:'hands-free'}:{})}:{role:'assistant',content:[{type:'text',text:message.text}],api:model.api,provider:model.provider,model:model.id,stopReason:'stop',timestamp:message.timestamp,usage:{input:0,output:0,cacheRead:0,cacheWrite:0,totalTokens:0,cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}}});
           this.deliveryTransaction=true;
           try{if(!this.save())throw new Error('Unable to save the current chat');this.inbox=[];this.main.dispose();this.mainThreadId=cmd.threadId;this.main=this.createSession('main',undefined,restored);this.mainPaused=false;this.mainInterrupted=false;this.mainTurns=restored.filter((message:{role:string})=>message.role==='user').length;this.lastError=null;this.observationPending=[];}finally{this.deliveryTransaction=false;}
           for(const conversation of this.runtime.listConversations()){const generation=conversation.generations.at(-1)!;if(!conversation.parentConversationId&&generation.status.kind==='done'&&this.runtime.isModelSubscribed({conversationId:conversation.conversationId,generation:generation.generation})&&!generation.receipts.model)this.enqueueCompletion(conversation.conversationId,generation.generation);}
@@ -781,6 +839,12 @@ export class PocketRuntime {
     this.shuttingDown=true;
     let clean=false,persisted=false;
     try {
+      // A clean idle eviction is not an explicit Stop all. Don't re-arm after
+      // an interrupted checkpoint with pending work or display cleanup.
+      const idle=!this.mainPaused&&!this.mainInterrupted&&!this.busy&&!this.pumping&&!this.deliveryTransaction
+        &&!this.inbox.length&&!this.stoppingAll&&!this.releaseRetries.size&&!this.observing
+        &&!this.pendingDisplays.size&&!this.nativeDisplays.size
+        &&!this.runtime.listConversations().some(c=>c.currentGeneration||c.isStopping);
       if(this.pendingSave){clearTimeout(this.pendingSave);this.pendingSave=undefined;}
       persisted=await this.stopAll();
       const deadline=Date.now()+1400;
@@ -792,6 +856,7 @@ export class PocketRuntime {
       if(this.observerSession){try{this.observerSession.abort();}catch{}try{this.observerSession.dispose();}catch{}this.observerSession=undefined;}
       for(const session of this.sessions.values())try{session.dispose();}catch{}
       try{this.main.dispose();}catch{}
+      if(idle&&clean&&persisted&&!this.releaseRetries.size)this.mainPaused=false;
       persisted=this.save()&&persisted;
       await this.mcp.close();
     } catch(e) {this.reportError(e);}
@@ -847,7 +912,7 @@ export class PocketRuntime {
       // Queued workers may not have a session yet, but their first checkpoint must already own a unique archive scope.
       for(const worker of workers)if(!this.workerHistoryOwners.has(worker.conversationId))
         this.workerHistoryOwners.set(worker.conversationId,worker.conversationId+'@'+randomUUID());
-      let state:any={version:1,mainThreadId:this.mainThreadId,workerHistoryOwners:Object.fromEntries(this.workerHistoryOwners),workerMainThreads:Object.fromEntries(this.workerMainThreads),config:this.config,providerRevision:this.credentials.providerRevision,busy:this.busy,lastError:this.lastError,mainPaused:this.mainPaused,totalStarts:this.totalStarts,personalInstructions:this.personalInstructions,mainMessages:stripImages(this.main.messages),workers,workerMessages,workerReasoningProofs:Object.fromEntries(this.workerReasoningProofs),inbox:this.inbox,delivered:[...this.delivered],mainTurns:this.mainTurns,observationPending:this.observationPending};
+      let state:any={version:1,mainThreadId:this.mainThreadId,workerHistoryOwners:Object.fromEntries(this.workerHistoryOwners),workerMainThreads:Object.fromEntries(this.workerMainThreads),config:this.config,providerRevision:this.credentials.providerRevision,busy:this.busy,lastError:this.lastError,mainPaused:this.mainPaused,mainInterrupted:this.mainInterrupted,totalStarts:this.totalStarts,personalInstructions:this.personalInstructions,mainMessages:stripImages(this.main.messages),workers,workerMessages,workerReasoningProofs:Object.fromEntries(this.workerReasoningProofs),inbox:this.inbox.filter(item=>item.inputSource!=='hands-free'),delivered:[...this.delivered],mainTurns:this.mainTurns,observationPending:this.observationPending};
       let serialized=this.redactCheckpoint(state);
       if(utf8Bytes(serialized)>MAX_DURABLE_CHECKPOINT_BYTES) {
         const compactWorkers:any={};

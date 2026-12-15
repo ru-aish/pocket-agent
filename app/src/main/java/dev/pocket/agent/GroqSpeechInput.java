@@ -30,14 +30,24 @@ final class GroqSpeechInput implements AutoCloseable {
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final AtomicBoolean closed = new AtomicBoolean(), stopped = new AtomicBoolean();
     private final OkHttpClient client = new OkHttpClient.Builder().connectTimeout(8, TimeUnit.SECONDS).readTimeout(30, TimeUnit.SECONDS).writeTimeout(12, TimeUnit.SECONDS).retryOnConnectionFailure(false).build();
+    private final Object captureLock = new Object();
+    private AudioRecord microphone;
+    private boolean started;
     private volatile Call call;
     GroqSpeechInput(Context context, Listener listener) { this.context = context.getApplicationContext(); this.listener = listener; }
-    void start() { executor.submit(this::capture); }
+    void start() {
+        synchronized (captureLock) {
+            if (closed.get() || started) return;
+            started = true;
+            executor.submit(this::capture);
+        }
+    }
     void finish() { stopped.set(true); }
     private void status(String value) { main.post(() -> { if (!closed.get()) listener.status(value); }); }
     private void capture() {
         AudioRecord recorder = null; byte[] pcm = null;
         try {
+            if (closed.get()) return;
             String key = new VoiceCredentialStore(context, "groq").read();
             if (key.isEmpty()) throw new IllegalStateException("Add your Groq speech key in Voice settings.");
             int size = Math.max(6400, AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT));
@@ -46,7 +56,12 @@ final class GroqSpeechInput implements AutoCloseable {
             recorder = new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, 16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, size);
             if (recorder.getState() != AudioRecord.STATE_INITIALIZED) throw new IllegalStateException("Microphone could not start.");
             ByteArrayOutputStream audio = new ByteArrayOutputStream(); byte[] frame = new byte[3200]; int voiced = 0, quiet = 0; boolean heard = false;
-            recorder.startRecording(); status("Listening… Speak, then tap Finish or pause.");
+            synchronized (captureLock) {
+                if (closed.get()) return;
+                microphone = recorder;
+                recorder.startRecording();
+            }
+            status("Listening… Speak, then tap Finish or pause.");
             long deadline = android.os.SystemClock.elapsedRealtime() + 30000;
             while (!closed.get() && !stopped.get() && android.os.SystemClock.elapsedRealtime() < deadline) {
                 int count = recorder.read(frame, 0, frame.length); if (count < 0) throw new IllegalStateException("Microphone capture failed.");
@@ -55,7 +70,7 @@ final class GroqSpeechInput implements AutoCloseable {
                 if (Math.sqrt(energy / (count / 2)) > 740) { voiced++; quiet = 0; if (voiced >= 2) heard = true; } else if (heard) quiet++;
                 if (heard && audio.size() >= 32000 && quiet >= 12) break;
             }
-            recorder.stop(); recorder.release(); recorder = null; Arrays.fill(frame, (byte) 0);
+            release(recorder); recorder = null; Arrays.fill(frame, (byte) 0);
             if (closed.get()) return;
             if (!heard) throw new IllegalStateException("No clear speech detected. Try again or choose system speech.");
             pcm = audio.toByteArray(); status("Transcribing with Groq Whisper…");
@@ -75,7 +90,30 @@ final class GroqSpeechInput implements AutoCloseable {
         } catch (Exception error) {
             String message = error instanceof IllegalStateException ? error.getMessage() : "Groq voice could not complete. Check microphone access and your connection.";
             main.post(() -> { if (!closed.get()) listener.failure(message); });
-        } finally { if (recorder != null) { try { recorder.stop(); } catch (IllegalStateException alreadyStopped) { } recorder.release(); } if (pcm != null) Arrays.fill(pcm, (byte) 0); }
+        } finally { if (recorder != null) release(recorder); if (pcm != null) Arrays.fill(pcm, (byte) 0); }
     }
-    @Override public void close() { if (closed.compareAndSet(false, true)) { stopped.set(true); Call active = call; if (active != null) active.cancel(); executor.shutdownNow(); client.dispatcher().executorService().shutdown(); client.connectionPool().evictAll(); } }
+
+    private void release(AudioRecord recorder) {
+        synchronized (captureLock) {
+            if (microphone == recorder) microphone = null;
+            try { recorder.stop(); } catch (IllegalStateException alreadyStopped) { }
+            recorder.release();
+        }
+    }
+
+    @Override public void close() {
+        if (!closed.compareAndSet(false, true)) return;
+        stopped.set(true);
+        synchronized (captureLock) {
+            if (microphone != null) {
+                // Stop the native stream now, unblocking any read. The worker releases its recorder.
+                try { microphone.stop(); } catch (IllegalStateException alreadyStopped) { }
+            }
+        }
+        Call active = call;
+        if (active != null) active.cancel();
+        executor.shutdownNow();
+        client.dispatcher().executorService().shutdown();
+        client.connectionPool().evictAll();
+    }
 }

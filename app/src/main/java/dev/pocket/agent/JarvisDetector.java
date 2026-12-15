@@ -129,6 +129,12 @@ final class JarvisDetector implements AutoCloseable {
     float lastScore() { return lastScore; }
 
     @Override public void close() throws OrtException {
+        Arrays.fill(history, 0f);
+        Arrays.fill(recentFeatures, 0f);
+        melHistory.forEach(row -> Arrays.fill(row, 0f));
+        features.forEach(row -> Arrays.fill(row, 0f));
+        melHistory.clear();
+        features.clear();
         OrtException failure=null;
         for(OrtSession session:new OrtSession[]{wake,embedding,mel}) {
             try {session.close();}

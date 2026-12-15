@@ -26,7 +26,8 @@ public final class PocketVoiceSession extends VoiceInteractionSession {
                 } else if (new VoiceCredentialStore(context).read().isEmpty()) {
                     Toast.makeText(context, "Pocket Agent: configure Deepgram voice key", Toast.LENGTH_LONG).show();
                 } else {
-                    context.startForegroundService(SubscriptionVoiceSettings.wakeIntent(context));
+                    if (!VoiceListeningService.startManual(context))
+                        Toast.makeText(context, "The previous voice request is stopping. Try again.", Toast.LENGTH_SHORT).show();
                 }
             } catch (Exception error) {
                 Toast.makeText(context, "Pocket Agent: could not start background voice", Toast.LENGTH_LONG).show();

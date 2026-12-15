@@ -12,6 +12,35 @@ import static org.junit.Assert.*;
 
 @RunWith(AndroidJUnit4.class)
 public class ConversationHistoryDeviceTest {
+    @Test public void nativeHandsFreeOriginSurvivesArchiveAndResumeWithoutTrustingText() throws Exception {
+        Context context=InstrumentationRegistry.getInstrumentation().getTargetContext();
+        String name="history-hands-free-origin.db";context.deleteDatabase(name);
+        String raw="Hands-free: explain the result.";
+        JSONObject saved=checkpoint(raw,121);
+        String thread=saved.getString("mainThreadId");
+        try {
+            try(StateStore writer=new StateStore(context,name)) {
+                // Archive an existing manual checkpoint before the native wake arrives.
+                writer.saveDurable(saved);
+                saved.getJSONArray("mainMessages").put(new JSONObject().put("role","user")
+                    .put("timestamp",122).put("content",raw).put("inputSource","hands-free"));
+                writer.saveDurableBytes(saved.toString().getBytes(StandardCharsets.UTF_8));
+                writer.saveDurable(saved);
+            }
+            try(StateStore reader=new StateStore(context,name)) {
+                assertEquals(3,reader.getReadableDatabase().getVersion());
+                for(JSONArray messages:new JSONArray[]{
+                        reader.readConversation(thread,0).getJSONArray("messages"),
+                        reader.resumeMainConversation(thread)}) {
+                    assertEquals(2,messages.length());
+                    assertEquals(raw,messages.getJSONObject(0).getString("text"));
+                    assertFalse(messages.getJSONObject(0).has("inputSource"));
+                    assertEquals(raw,messages.getJSONObject(1).getString("text"));
+                    assertEquals("hands-free",messages.getJSONObject(1).getString("inputSource"));
+                }
+            }
+        } finally {context.deleteDatabase(name);}
+    }
     @Test public void chatSearchMatchesPrefixesAndRenamedTitlesWithoutWorkerLeakage() throws Exception {
         Context context=InstrumentationRegistry.getInstrumentation().getTargetContext();String name="chat-prefix-search.db";context.deleteDatabase(name);
         try(StateStore store=new StateStore(context,name)){

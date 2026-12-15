@@ -85,6 +85,12 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
     private int visibleMessages = 60;
     private boolean showAllSettings;
     private GroqSpeechInput groqCapture;
+    private void stopGroqDictation() {
+        if (groqCapture == null) return;
+        groqCapture.close();
+        groqCapture = null;
+        WakeWordService.resumeAfterConversation(this);
+    }
     private String pendingDictationEngine="system";
     private PocketWebUi pocketUi;
     private volatile JSONObject webAuth = json("state", "idle");
@@ -224,7 +230,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
             }
         }
     }
-    @Override protected void onStop() { if(groqCapture!=null){groqCapture.close();groqCapture=null;if(pocketUi!=null)pocketUi.event("voice",json("active",false,"message","Recording stopped"));}AgentService.unobserve(this); SubscriptionVoiceService.unobserve(this); super.onStop(); }
+    @Override protected void onStop() { if(groqCapture!=null){stopGroqDictation();if(pocketUi!=null)pocketUi.event("voice",json("active",false,"message","Recording stopped"));}AgentService.unobserve(this); SubscriptionVoiceService.unobserve(this); super.onStop(); }
     @Override public void onVoiceState(boolean active, String message) {
         if(pocketUi!=null)pocketUi.event("voice",json("active",active,"message",message));
         voiceConversation.setText(active ? "Disconnect Codex voice" : "Start Codex voice");
@@ -297,12 +303,14 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
     }
     @Override protected void onDestroy() {
         if (pocketUi != null) pocketUi.close();
-        if (groqCapture != null) groqCapture.close();
+        stopGroqDictation();
         invalidateAccountOperations();
         accountFiles.shutdownNow(); historyQueries.shutdownNow(); uiReads.shutdownNow(); store.close(); super.onDestroy();
     }
     @Override public void onAgentEvent(JSONObject event) {
         if (pocketUi != null) {
+            if ("wake_status".equals(event.optString("type")))
+                pocketUi.event("wake", json("enabled", event.optBoolean("enabled")));
             // State is pulled by the WebView; do not serialize its full transcript twice.
             pocketUi.event("agent", json("type",event.optString("type"),"error",event.optString("error")));
             PocketWebUi.Reply reply = webRequests.remove(event.optString("requestId"));
@@ -528,6 +536,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
         command(json("action", "inspect_worker", "conversationId", id));
     }
     private void command(JSONObject command) {
+        if ("configure".equals(command.optString("action"))) WakeWordService.checkMainRecipient(this);
         Intent service = new Intent(this, AgentService.class).setAction(AgentService.ACTION_COMMAND).putExtra("command", command.toString());
         startForegroundService(service);
     }
@@ -979,7 +988,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
             case "/native/dictation" -> {String engine=getSharedPreferences("pocket-ui",0).getString("voiceEngine","system");startDictation(engine.equals("codex")?"system":engine);}
             case "/native/live-voice" -> {if(credentials.getVoiceCodex().optString("accessToken").isEmpty())throw new IllegalStateException("Connect a ChatGPT voice account in Voice settings");toggleVoiceConversation();}
             case "/native/voice/finish" -> {if(groqCapture!=null)groqCapture.finish();}
-            case "/native/voice/stop" -> {if(groqCapture!=null){groqCapture.close();groqCapture=null;}pocketUi.event("voice",json("active",false,"message",""));stopService(new Intent(this,SubscriptionVoiceService.class));stopService(new Intent(this,VoiceListeningService.class));}
+            case "/native/voice/stop" -> {WakeWordService.stopTurn(); stopGroqDictation();pocketUi.event("voice",json("active",false,"message",""));stopService(new Intent(this,SubscriptionVoiceService.class));stopService(new Intent(this,VoiceListeningService.class));}
             case "/native/voice/disconnect-account" -> {
                 if(activeWork())throw new IllegalStateException("Stop active work before disconnecting voice");
                 Runnable disconnect=()->{
@@ -1101,7 +1110,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
                 public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
                     String engine = engines[position]; getSharedPreferences("pocket-ui", 0).edit().putString("voiceEngine", engine).apply(); controls.removeAllViews();
                     if (engine.equals("groq")) { controls.addView(activityMeta("Whisper large v3 turbo · 16 kHz short recordings · review text before sending.")); controls.addView(button("Groq speech key", MainActivity.this::groqKeySettings)); }
-                    else if (engine.equals("deepgram")) { controls.addView(activityMeta("Uses the original live assistant pipeline, including interruption and spoken replies.")); controls.addView(button("Deepgram voice key", MainActivity.this::voiceKeySettings)); controls.addView(button("Enable Hey Jarvis", MainActivity.this::enableWakeWord)); controls.addView(button("Disable Hey Jarvis", () -> startService(new Intent(MainActivity.this, WakeWordService.class).setAction(WakeWordService.ACTION_DISABLE)))); }
+                    else if (engine.equals("deepgram")) { controls.addView(activityMeta("Uses the original live assistant pipeline, including interruption and spoken replies.")); controls.addView(button("Deepgram voice key", MainActivity.this::voiceKeySettings)); }
                     else if (engine.equals("codex")) {
                         try { JSONObject account = new CredentialStore(MainActivity.this).getVoiceCodex(); controls.addView(activityMeta(account.optString("accountId").isEmpty() ? "Voice account not connected" : "Protected ChatGPT voice account connected")); } catch (Exception unavailable) { controls.addView(activityMeta("Protected voice login is unavailable.")); }
                         controls.addView(button("Sign in to ChatGPT for voice", () -> { if (activeWork()) toast("Stop active work before changing voice login"); else signInAccount(true); }));
@@ -1109,6 +1118,9 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
                     } else controls.addView(activityMeta("Uses your installed speech recognizer. No Groq or Deepgram key is required."));
                 }
             });
+            body.addView(button("Enable Hey Jarvis", this::enableWakeWord));
+            body.addView(button("Disable Hey Jarvis", () ->
+                startService(new Intent(this, WakeWordService.class).setAction(WakeWordService.ACTION_DISABLE))));
             settingsRow(body, "Advanced voice controls", "Hybrid thresholds, calibration, account security & audio troubleshooting", () -> { showAllSettings = true; settings(); });
             settingsRow(body, "Default assistant", "Choose Pocket in Android settings", this::chooseAssistant);
         });
@@ -1120,11 +1132,13 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
     }
     private void startGroqDictation() {
         if(pocketUi!=null){
-            if(groqCapture!=null)groqCapture.close();
+            stopGroqDictation();
+            WakeWordService.stopTurn();
+            WakeWordService.pauseForConversation();
             groqCapture=new GroqSpeechInput(this,new GroqSpeechInput.Listener(){
                 public void status(String message){pocketUi.event("voice",json("active",true,"message",message,"groq",true));}
-                public void result(String text){pocketUi.event("dictation",json("text",text));pocketUi.event("voice",json("active",false,"message",""));if(groqCapture!=null){groqCapture.close();groqCapture=null;}}
-                public void failure(String message){pocketUi.event("voice",json("active",false,"message",message));pocketUi.event("notice",json("text",message));if(groqCapture!=null){groqCapture.close();groqCapture=null;}}
+                public void result(String text){pocketUi.event("dictation",json("text",text));pocketUi.event("voice",json("active",false,"message",""));if(groqCapture!=null){stopGroqDictation();}}
+                public void failure(String message){pocketUi.event("voice",json("active",false,"message",message));pocketUi.event("notice",json("text",message));if(groqCapture!=null){stopGroqDictation();}}
             });groqCapture.start();return;
         }
         try { if (!new VoiceCredentialStore(this, "groq").configured()) { groqKeySettings(); return; } } catch (RuntimeException unavailable) { toast("Re-enter your Groq speech key"); return; }
@@ -1135,7 +1149,13 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
             public void result(String text) { if (isDestroyed() || !dialog.isShowing()) return; input.setText(text); input.requestFocus(); dialog.dismiss(); toast("Voice text added. Review it before sending."); }
             public void failure(String message) { if (dialog.isShowing()) { detail.setText(message); dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(false); } }
         });
-        if (groqCapture != null) groqCapture.close(); groqCapture = capture; dialog.setOnDismissListener(ignored -> { capture.close(); if (groqCapture == capture) groqCapture = null; }); dialog.setOnShowListener(ignored -> { dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> capture.finish()); capture.start(); }); dialog.show();
+        stopGroqDictation();
+        WakeWordService.stopTurn();
+        WakeWordService.pauseForConversation();
+        groqCapture = capture;
+        dialog.setOnDismissListener(ignored -> { if (groqCapture == capture) stopGroqDictation(); });
+        dialog.setOnShowListener(ignored -> { dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> capture.finish()); capture.start(); });
+        dialog.show();
     }
     private void openChats() {
         android.app.Dialog drawer = new android.app.Dialog(this, R.style.PocketTheme); LinearLayout panel = column(); panel.setPadding(dp(16), dp(24), dp(16), dp(20)); panel.setBackgroundColor(getColor(R.color.pocket_surface));
@@ -1877,6 +1897,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
         super.onActivityResult(request, result, data);
         if(request==64001&&pocketUi!=null){pocketUi.fileResult(result,data);return;}
         if (request == DICTATE_MESSAGE) {
+            WakeWordService.resumeAfterConversation(this);
             if (result == RESULT_OK && data != null) {
                 java.util.ArrayList<String> lines = data.getStringArrayListExtra(android.speech.RecognizerIntent.EXTRA_RESULTS);
                 if (lines != null && !lines.isEmpty()) { input.setText(lines.get(0)); input.requestFocus(); toast("Voice text added. Review it before sending."); }
@@ -1967,34 +1988,65 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
         }
         if (engine.equals("groq")) { startGroqDictation(); return; }
         if (engine.equals("system")) {
+            WakeWordService.stopTurn();
+            WakeWordService.pauseForConversation();
             try {
                 startActivityForResult(new Intent(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
                     .putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE_MODEL, android.speech.RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                     .putExtra(android.speech.RecognizerIntent.EXTRA_PROMPT, "Speak to Pocket"), DICTATE_MESSAGE);
-            } catch (android.content.ActivityNotFoundException unavailable) { toast("No system speech recognizer is installed. Choose another speech engine in settings."); }
+            } catch (android.content.ActivityNotFoundException unavailable) {
+                WakeWordService.resumeAfterConversation(this);
+                toast("No system speech recognizer is installed. Choose another speech engine in settings.");
+            }
             return;
         }
         try {
             if (!new VoiceCredentialStore(this).configured()) { voiceKeySettings(); return; }
-            startForegroundService(new Intent(this, VoiceListeningService.class).setAction(VoiceListeningService.ACTION_START));
+            if (!VoiceListeningService.startManual(this)) toast("The previous voice request is stopping. Try again.");
         } catch (RuntimeException unavailable) { toast("Unable to start voice. Check your voice key and microphone permission."); }
     }
     private void enableWakeWord() {
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 108);
-            return;
+        if (WakeWordService.enabled(this)) { toast("Hey Jarvis is already listening"); return; }
+        if (WakeWordService.mainRecipient(this).isEmpty()) {
+            toast("Connect your main chat model in AI & model first"); return;
         }
-        boolean configured;
-        try { configured = new VoiceCredentialStore(this).configured(); }
-        catch (RuntimeException unreadable) {
-            toast("Stored Deepgram key is unavailable; re-enter your voice key"); return;
+        java.util.ArrayList<String> needed = new java.util.ArrayList<>();
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
+            needed.add(Manifest.permission.RECORD_AUDIO);
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+            needed.add(Manifest.permission.POST_NOTIFICATIONS);
+        if (!needed.isEmpty()) { requestPermissions(needed.toArray(new String[0]), 108); return; }
+        if (!getSystemService(android.app.NotificationManager.class).areNotificationsEnabled()) {
+            toast("Allow Pocket Agent notifications to use Hey Jarvis"); return;
         }
-        if (!configured) { toast("Configure Deepgram voice key first"); return; }
+
+        String engine = WakeWordService.engine(this);
         try {
-            startForegroundService(new Intent(this, WakeWordService.class)
-                .setAction(WakeWordService.ACTION_ENABLE));
-            toast("Hey Jarvis enabled");
-        } catch (RuntimeException denied) { toast("Android denied background listening"); }
+            if (("deepgram".equals(engine) || "groq".equals(engine))
+                    && !new VoiceCredentialStore(this, engine).configured()) {
+                toast("Set up " + ("groq".equals(engine) ? "Groq" : "Deepgram") + " in Voice settings first"); return;
+            }
+            if (("system".equals(engine) || "codex".equals(engine)
+                    || ("deepgram".equals(engine) && VoiceSttSettings.mode(this).usesDirectAndroidRecognizer()))
+                    && !AndroidDefaultSpeechRecognizer.supported(this)) {
+                toast("Enable Android speech recognition or choose a different speech provider"); return;
+            }
+        } catch (RuntimeException unreadable) { toast("Check your saved voice connection"); return; }
+
+        String route = switch (engine) {
+            case "deepgram" -> "Speech uses your Deepgram settings.";
+            case "groq" -> "Commands use Groq speech recognition and phone speech for replies.";
+            default -> "Commands use Android speech recognition and phone speech for replies.";
+        };
+        new AlertDialog.Builder(this).setTitle("Enable hands-free Hey Jarvis?")
+            .setMessage("Wake detection stays on this phone. After the cue, your command goes straight to your active Pocket chat with its normal tools and confirmations. Anyone nearby can trigger it, even when the phone is locked. "
+                + route + " Command audio and replies may use online services. You can stop listening from the ongoing notification.")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Start listening", (dialog, which) -> {
+                try { WakeWordService.arm(this); }
+                catch (RuntimeException denied) { toast("Android denied background listening"); }
+            }).show();
     }
 
     private void disconnectVoiceAccount(AlertDialog settingsDialog) {
@@ -2021,8 +2073,9 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
             else toast("Microphone permission is required for voice");
         }
         if (requestCode == 108) {
-            if (results.length != 0 && results[0] == PackageManager.PERMISSION_GRANTED) enableWakeWord();
-            else toast("Microphone permission is required for Hey Jarvis");
+            if (results.length != 0 && java.util.Arrays.stream(results).allMatch(r -> r == PackageManager.PERMISSION_GRANTED))
+                enableWakeWord();
+            else toast("Microphone and notifications must be allowed for Hey Jarvis");
         }
     }
 

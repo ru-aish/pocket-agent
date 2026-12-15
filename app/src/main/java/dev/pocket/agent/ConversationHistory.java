@@ -21,6 +21,8 @@ import org.json.JSONObject;
  * All writes occur inside StateStore's checkpoint transaction. No server or model is needed.
  */
 final class ConversationHistory {
+    private static final String HANDS_FREE_SOURCE="hands-free";
+    private static final String HANDS_FREE_KEY_PREFIX=HANDS_FREE_SOURCE+":";
     private static final Pattern TOKEN=Pattern.compile("[\\p{L}\\p{N}_]+");
     private static final String COMMON=" a an and are as at be been but by can could did do does for from had has have how i in is it its me my of on or our please said say she so tell than that the their them there these this to was were what when where which who why will with would you your ";
     private ConversationHistory() {}
@@ -78,7 +80,7 @@ final class ConversationHistory {
             while(reader.hasNext()) {
                 String name=reader.nextName();
                 switch(name) {
-                    case "role":message.put(name,string(reader));break;
+                    case "role":case "inputSource":message.put(name,string(reader));break;
                     case "timestamp": {
                         String raw=string(reader);long timestamp=0;
                         try{timestamp=Long.parseLong(raw);}catch(NumberFormatException ignored){}
@@ -140,7 +142,7 @@ final class ConversationHistory {
             if(progress.moveToFirst()) {
                 int position=progress.getInt(0);
                 // Live transcripts append immutable messages; trimming or a changed tail invalidates this cursor.
-                if(position>0&&position<=messages.length()&&progress.getString(1).equals(messageFingerprint(thread,messages.optJSONObject(position-1))))start=position;
+                if(position>0&&position<=messages.length()&&progress.getString(1).equals(messageFingerprint(thread,owner,messages.optJSONObject(position-1))))start=position;
             }
         }
         for(int i=start;i<messages.length();i++) {
@@ -153,7 +155,8 @@ final class ConversationHistory {
             ContentValues values=new ContentValues();
             values.put("thread_id",thread);values.put("owner",owner);values.put("role",role);
             values.put("timestamp",timestamp);values.put("text",content);
-            values.put("event_key",fingerprint(thread,role,timestamp,content));
+            // Keep manual-row keys unchanged; only known native metadata is namespaced.
+            values.put("event_key",eventKey(thread,owner,message,content));
             long id=db.insertWithOnConflict("conversation_history",null,values,SQLiteDatabase.CONFLICT_IGNORE);
             if(id<0) {
                 // CONFLICT_IGNORE also hides some SQLite failures. Only an existing key is a duplicate.
@@ -167,7 +170,7 @@ final class ConversationHistory {
         }
         if(messages.length()>0) {
             ContentValues progress=new ContentValues();progress.put("thread_id",thread);progress.put("position",messages.length());
-            progress.put("fingerprint",messageFingerprint(thread,messages.optJSONObject(messages.length()-1)));
+            progress.put("fingerprint",messageFingerprint(thread,owner,messages.optJSONObject(messages.length()-1)));
             if(db.insertWithOnConflict("conversation_history_progress",null,progress,SQLiteDatabase.CONFLICT_REPLACE)<0)
                 throw new IllegalStateException("Archive progress persistence failed");
         }
@@ -178,9 +181,20 @@ final class ConversationHistory {
         int end=Character.isHighSurrogate(text.charAt(99999))?99999:100000;
         return text.substring(0,end)+" [archived excerpt]";
     }
-    private static String messageFingerprint(String thread,JSONObject message) {
-        if(message==null)return "null";
-        return fingerprint(thread,message.optString("role"),message.optLong("timestamp",0),archiveText(message));
+    private static String eventKey(String thread,String owner,JSONObject message,String text) {
+        String role=message.optString("role");
+        String prefix="main".equals(owner)&&"user".equals(role)&&HANDS_FREE_SOURCE.equals(message.optString("inputSource"))
+            ? HANDS_FREE_KEY_PREFIX : "";
+        return prefix+fingerprint(thread,role,message.optLong("timestamp",0),text);
+    }
+    private static String messageFingerprint(String thread,String owner,JSONObject message) {
+        return message==null?"null":eventKey(thread,owner,message,archiveText(message));
+    }
+    private static JSONObject conversationMessage(Cursor row) throws org.json.JSONException {
+        JSONObject message=new JSONObject().put("role",row.getString(0))
+            .put("text",row.getString(1)).put("timestamp",row.getLong(2));
+        if(row.getString(3).startsWith(HANDS_FREE_KEY_PREFIX))message.put("inputSource",HANDS_FREE_SOURCE);
+        return message;
     }
 
     static void archive(SQLiteDatabase db,JSONObject checkpoint) {
@@ -240,8 +254,8 @@ final class ConversationHistory {
         int total;
         try (Cursor count = db.rawQuery("SELECT COUNT(*) FROM conversation_history WHERE thread_id=?", new String[]{threadId})) { count.moveToFirst(); total = count.getInt(0); }
         JSONArray messages = new JSONArray();
-        try (Cursor cursor = db.rawQuery("SELECT role,text,timestamp FROM conversation_history WHERE thread_id=? ORDER BY timestamp,id LIMIT 60 OFFSET ?", new String[]{threadId, String.valueOf(offset)})) {
-            while (cursor.moveToNext()) try { messages.put(new JSONObject().put("role", cursor.getString(0)).put("text", cursor.getString(1)).put("timestamp", cursor.getLong(2))); }
+        try (Cursor cursor = db.rawQuery("SELECT role,text,timestamp,event_key FROM conversation_history WHERE thread_id=? ORDER BY timestamp,id LIMIT 60 OFFSET ?", new String[]{threadId, String.valueOf(offset)})) {
+            while (cursor.moveToNext()) try { messages.put(conversationMessage(cursor)); }
             catch (org.json.JSONException invalid) { throw new IllegalStateException("Could not read conversation page", invalid); }
         }
         try { return new JSONObject().put("messages", messages).put("total", total).put("offset", offset); }
@@ -250,11 +264,11 @@ final class ConversationHistory {
     static JSONArray resumeMain(SQLiteDatabase db,String threadId) {
         if(threadId==null||threadId.isEmpty()||threadId.length()>180)throw new IllegalArgumentException("Invalid conversation");
         ArrayList<JSONObject> tail=new ArrayList<>();int bytes=0;
-        try(Cursor cursor=db.rawQuery("SELECT role,text,timestamp FROM conversation_history WHERE thread_id=? AND owner='main' ORDER BY timestamp DESC,id DESC LIMIT 2048",new String[]{threadId})){
+        try(Cursor cursor=db.rawQuery("SELECT role,text,timestamp,event_key FROM conversation_history WHERE thread_id=? AND owner='main' ORDER BY timestamp DESC,id DESC LIMIT 2048",new String[]{threadId})){
             while(cursor.moveToNext()){
                 String text=cursor.getString(1);int size=text.getBytes(StandardCharsets.UTF_8).length;
                 if(bytes+size>6000000)break;bytes+=size;
-                try{tail.add(new JSONObject().put("role",cursor.getString(0)).put("text",text).put("timestamp",cursor.getLong(2)));}catch(org.json.JSONException invalid){throw new IllegalStateException("Could not load conversation",invalid);}
+                try{tail.add(conversationMessage(cursor));}catch(org.json.JSONException invalid){throw new IllegalStateException("Could not load conversation",invalid);}
             }
         }
         if(tail.isEmpty())throw new IllegalArgumentException("This main conversation could not be found");

@@ -402,7 +402,10 @@ public final class SubscriptionVoiceService extends Service implements AgentServ
             stopSelf(startId);
             return START_NOT_STICKY;
         }
-        if (wake) stopService(new Intent(this, VoiceListeningService.class));
+        if (wake) {
+            WakeWordService.stopTurn();
+            stopService(new Intent(this, VoiceListeningService.class));
+        }
         if (!wake) {
             try { pendingAnnouncement = VoiceAnnouncement.fromIntent(intent); }
             catch (RuntimeException invalid) {
@@ -440,8 +443,6 @@ public final class SubscriptionVoiceService extends Service implements AgentServ
         if (wake) {
             // The default Android recognizer owns the first utterance; WebRTC
             // recording starts only after it releases the microphone.
-            byte[] preroll = intent.getByteArrayExtra(WakeWordService.EXTRA_WAKE_PREROLL);
-            if (preroll != null) java.util.Arrays.fill(preroll, (byte) 0);
             lifecycle.wake(SystemClock.elapsedRealtime());
         } else {
             if (!lifecycle.announce(pendingAnnouncement.id, pendingAnnouncement.message,

@@ -1,18 +1,31 @@
-# Hey Jarvis local detection
+# Hey Jarvis hands-free voice
 
-Pocket Agent supports an optional, user-enabled Android microphone foreground service that
-runs openWakeWord entirely on-device. The detector uses 16 kHz mono PCM and evaluates one
-80 ms frame at a time with a default decision threshold of **0.75**. Settings exposes an adjustable 1–99% confidence threshold,
-persisted separately from cloud credentials and applied to active listening without restarting.
-Thresholds below 30% are deliberately marked experimental because of false activations. ONNX inference is
-single-threaded. The Node/Pi runtime, Deepgram STT and TTS are not started until a wake-word
-detection. Android will show the microphone privacy indicator while enabled.
+1. In Pocket Agent, select a speech recognizer and **Enable Hey Jarvis**. Confirm the hands-free behavior and allow microphone access and notifications. Pocket starts the visible Android microphone foreground service while you are in the app. An install or update does not arm the listener.
+2. Say **Hey Jarvis**, wait for the cue, then speak your request. Detection stays on the phone. Pocket releases the detector's microphone before recognizing your command; the wake utterance and its audio buffer are never sent to a speech provider. Only fresh command speech reaches the selected recognizer. Android continues to show its microphone indicator when applicable.
+3. The final transcript goes straight to your active Pocket chat as **Hands-free** input. The main agent can reply, ask a spoken clarification, call tools or delegate just as it can for manual input. Normal tool permissions and confirmations still apply; there is no extra approval for the transcript itself. Only the current turn's response is spoken. A handoff can finish speaking before the worker completes, and its result arrives in chat rather than being read aloud later.
+4. The armed listener can work with Pocket in the background or on a locked phone, subject to Android and device limits. **The wake phrase is not authentication.** Anyone nearby can say the phrase to start a real request, and anyone in earshot can hear the spoken answer. False activations can also start a request. If you do not want that, choose **Stop listening** in the foreground notification. **Stop all** disables it as well. Stopping listening or playback does not recall a request already accepted by the main agent.
 
-The service has a foreground notification with a **Disable wake word** action. It pauses
-recording before Deepgram acquires the microphone. Its last 800 ms of audio is queued before
-fresh Deepgram PCM to reduce truncation of a continuous wake phrase plus command. Short
-recording errors retry after a three-second backoff. The command session returns to wake
-listening after Deepgram stops; stop-all disables the wake service first.
+A microphone interruption is retried twice while the original opt-in remains active. Revoked permissions or an invalid model stop listening immediately. If Android stops the Pocket process, reopen Pocket and enable Hey Jarvis again; the app does not silently reactivate the microphone after a restart.
+
+**Speech routes.** System speech uses Android's recognizer and phone text-to-speech. Groq Whisper sends the fresh command to Groq for transcription and uses the phone for text-to-speech. Selecting Codex for voice uses the Android recognizer and phone text-to-speech for a wake request; it does not start a Codex live call. Explicit Codex live calls are unchanged. Deepgram uses the existing Deepgram/Android voice path, with the selected speech recognition mode and native streamed speech output.
+
+## Local detector and private Spring evaluation
+
+Ordinary installs without a private evaluation pack retain the existing openWakeWord detector. It listens at 16 kHz mono with 80 ms frames and a default 75% confidence threshold. The adjustable threshold and optional enrollment affect this legacy detector; they do not affect the pinned Spring evaluation model.
+
+Spring (Phase 115) is for authorized private testing in the isolated debug Preview app, on an emulator or your own USB-connected Android phone. Public and release builds do not contain or download a Spring pack. Verify the debug Preview APK's source commit and checksums before installing it on a test device. If you already have and are authorized to use the private pack:
+
+```sh
+POCKET_LOCAL_WAKE=1 scripts/provision-rs1.sh emulator-NNNN /private/path/spring.jck
+```
+
+For your own non-rooted USB test phone, install the matching ARM64 or universal debug Preview APK. Stop wake listening first, then run:
+
+```sh
+POCKET_LOCAL_WAKE=1 POCKET_PRIVATE_PHONE=1 scripts/provision-rs1.sh USB_DEVICE_SERIAL /private/path/spring.jck
+```
+
+The helper puts the verified pack in the debug Preview app's private no-backup storage, not an APK asset. It does not enable the mic. An invalid pack is rejected before microphone capture instead of silently selecting the legacy detector. Do not commit the pack, upload it to CI, or distribute it. See the [Spring notice](rs1/NOTICE).
 
 ## Enrollment limitation
 
@@ -29,18 +42,16 @@ app-private storage. Raw audio is never persisted. Reset removes the calibration
 
 ## Emulator verification
 
-The `voice-emulator.yml` workflow runs microphone-capture/replay and ONNX model instrumentation
-on an Android emulator. Synthetic fixture PCM covers a held-out British-accent wake phrase,
-an English female voice reading the wake phrase, and unrelated commands. These are useful
-smoke/regression tests, not an estimate of wake-word accuracy on human speech or idle battery
-cost. Tests must not modify the physical phone.
+The `voice-emulator.yml` workflow runs microphone-capture/replay and legacy model instrumentation on an Android emulator. The mobile UI workflow records a screen-only exercise with a scripted model, synthetic recognition and a test speech engine. These native tests verify session routing, that capture is closed before submission, and that playback starts before the stream ends. Clean CI invokes the Spring parity test, but it skips because no private pack is provisioned. These tests do not estimate wake accuracy on human speech or idle battery cost.
 
 `JarvisDeepgramTransportSmokeDeviceTest` optionally sends a PCM16 fixture to **real**
 Deepgram Flux when a Deepgram API key is already configured in the test emulator. This is a
 **detector-plus-transport smoke test, not proof of the whole agent handoff**. It skips when
-credentials are missing. To validate full audio-to-agent behavior, verify a foreground
-wake-word service, the Deepgram `EndOfTurn`, an agent command and response/TTS in one recorded
-emulator session. Do not claim the full integration passed from fixture-only tests.
+credentials are missing. To validate the whole experience, test the armed listener on a
+consented device, including locked and unlocked wake, the ready cue, fresh command speech,
+a hands-free chat entry and a streamed reply. Confirm that stopping the listener prevents
+further commands and that worker completion does not unexpectedly speak. A fixture or
+screen-only recording does not establish live mic or speaker behavior.
 
 ## Licensing
 
