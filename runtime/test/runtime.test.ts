@@ -869,6 +869,30 @@ test('hands-free speech uses main tools and streams its own answer with source p
  assert.equal(JSON.parse(runtime.dispatch(JSON.stringify(send))).ok,false,'duplicate delivery cannot run tools twice');
 });
 
+test('hands-free reply speaks a completed output item even with no streaming delta',async()=>{
+ const bridge=new Bridge(),runtime=new PocketRuntime(bridge);
+ const send=handsFreeCommand(runtime,'speak this result only');
+ const output='A completed response with no text delta.';
+ runtime.main.agent.streamFunction=((model:any)=>{
+   const stream=new AssistantMessageEventStream();
+   const response:any={role:'assistant',content:[{type:'text',text:output}],api:model.api,provider:model.provider,
+      model:model.id,stopReason:'stop',timestamp:Date.now(),
+      usage:{input:0,output:0,cacheRead:0,cacheWrite:0,totalTokens:0,cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}}};
+   queueMicrotask(()=>{
+     stream.push({type:'start',partial:response});
+     stream.push({type:'text_end',contentIndex:0,content:output,partial:response});
+     stream.push({type:'done',reason:'stop',message:response});
+     stream.end();
+   });
+   return stream;
+ }) as typeof runtime.main.agent.streamFunction;
+ command(runtime,send);
+ await until(()=>bridge.events.some(e=>e.sessionId===send.voiceSessionId&&e.type==='voice_end'));
+ assert.deepEqual(bridge.events.filter(e=>e.sessionId===send.voiceSessionId).map(e=>[e.type,e.text]),
+   [['voice_delta',output],['voice_end',undefined]]);
+ assert.ok(runtime.state().messages.some((m:any)=>m.role==='assistant'&&m.text===output));
+});
+
 test('hands-free dispatch ends speech as an independent worker continues and delivers to the same chat',async()=>{
  const bridge=new Bridge(),runtime=new PocketRuntime(bridge);
  const send=handsFreeCommand(runtime,'delegate delay=900');
@@ -937,10 +961,14 @@ test('idle eviction permits fresh wakes, while explicit stop and interruption do
  const interrupted=new PocketRuntime(interruptedBridge);
  await until(()=>interrupted.state().mainTurns===1&&!interrupted.state().active);
  assert.equal(JSON.parse(interrupted.dispatch(JSON.stringify(handsFreeCommand(interrupted,'do not resume')))).code,'wake_paused');
- command(interrupted,{action:'send',text:'resume in chat'});
- await until(()=>interrupted.state().mainTurns===2&&!interrupted.state().active);
- const afterResume=handsFreeCommand(interrupted,'resumed');
- command(interrupted,afterResume);
+ assert.equal(interruptedBridge.state.mainInterrupted,true);
+ const twiceInterrupted=new PocketRuntime(interruptedBridge);
+ assert.equal(JSON.parse(twiceInterrupted.dispatch(JSON.stringify(handsFreeCommand(twiceInterrupted,'still do not resume')))).code,'wake_paused');
+ command(twiceInterrupted,{action:'send',text:'resume in chat'});
+ await until(()=>twiceInterrupted.state().mainTurns===2&&!twiceInterrupted.state().active);
+ assert.equal(interruptedBridge.state.mainInterrupted,false);
+ const afterResume=handsFreeCommand(twiceInterrupted,'resumed');
+ command(twiceInterrupted,afterResume);
  await until(()=>interruptedBridge.events.some(e=>e.sessionId===afterResume.voiceSessionId&&e.type==='voice_end'));
 });
 

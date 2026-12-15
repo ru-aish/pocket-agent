@@ -103,8 +103,10 @@ public final class HandsFreeMainDeviceTest {
             waitFor(() -> speaker.count.get() != 0 && endings.get() == 1, "Expected spoken worker handoff");
             assertTrue(speaker.text.contains("worker"));
             int firstChunkCount = speaker.count.get();
-            test.runOnMainSync(() -> speaker.progress.onDone(speaker.utterance));
-            if (!speaker.text.contains("chat")) {
+            boolean hasAnotherChunk = !speaker.text.contains("chat");
+            String firstUtterance = speaker.utterance;
+            test.runOnMainSync(() -> speaker.progress.onDone(firstUtterance));
+            if (hasAnotherChunk) {
                 waitFor(() -> speaker.count.get() > firstChunkCount, "Expected the rest of the spoken handoff");
                 test.runOnMainSync(() -> speaker.progress.onDone(speaker.utterance));
             }

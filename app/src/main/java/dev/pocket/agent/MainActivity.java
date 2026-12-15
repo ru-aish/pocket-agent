@@ -2000,11 +2000,14 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
         }
         try {
             if (!new VoiceCredentialStore(this).configured()) { voiceKeySettings(); return; }
-            startForegroundService(new Intent(this, VoiceListeningService.class).setAction(VoiceListeningService.ACTION_START));
+            if (!VoiceListeningService.startManual(this)) toast("The previous voice request is stopping. Try again.");
         } catch (RuntimeException unavailable) { toast("Unable to start voice. Check your voice key and microphone permission."); }
     }
     private void enableWakeWord() {
         if (WakeWordService.enabled(this)) { toast("Hey Jarvis is already listening"); return; }
+        if (WakeWordService.mainRecipient(this).isEmpty()) {
+            toast("Connect your main chat model in AI & model first"); return;
+        }
         java.util.ArrayList<String> needed = new java.util.ArrayList<>();
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
             needed.add(Manifest.permission.RECORD_AUDIO);

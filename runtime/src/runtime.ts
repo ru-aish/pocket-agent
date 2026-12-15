@@ -133,7 +133,7 @@ export class PocketRuntime {
     const savedInbox=Array.isArray(saved.inbox)?saved.inbox:[];
     this.inbox=freshMainRequested?[]:savedInbox.filter((item:any)=>item?.inputSource!=='hands-free');
     this.delivered=new Set(saved.delivered??[]);this.mainTurns=freshMainRequested?0:(saved.mainTurns??0);
-    this.mainInterrupted=freshMainRequested?false:Boolean(saved.busy);
+    this.mainInterrupted=freshMainRequested?false:Boolean(saved.busy||saved.mainInterrupted);
     this.mainPaused=freshMainRequested?false:Boolean(saved.mainPaused);
     this.totalStarts=saved.totalStarts??0;
     this.observationPending=freshMainRequested?[]:(Array.isArray(saved.observationPending)?saved.observationPending.filter((x:any)=>typeof x==='string').slice(0,6):[]);
@@ -451,7 +451,12 @@ export class PocketRuntime {
           await this.main.continue();
           const last=this.main.messages.at(-1);
           if(last?.role==='assistant'&&last.stopReason==='error')this.reportError(last.errorMessage??'Provider request failed');
-          else if(!this.handsFreeTurn&&item.type==='user'&&typeof item.text==='string')this.queueObservation(item.text);
+          else if(this.handsFreeTurn&&this.speakingTurn&&!this.voiceTextEmitted&&last?.role==='assistant'
+              &&(last.stopReason==='stop'||last.stopReason==='length')) {
+            // Some providers return a complete output item without a delta.
+            const finalText=messageText(last);
+            if(finalText.trim())this.emit({type:'voice_delta',sessionId:this.speakingTurn,text:finalText});
+          } else if(!this.handsFreeTurn&&item.type==='user'&&typeof item.text==='string')this.queueObservation(item.text);
         }catch(e){this.reportError(e);}
         finally {
           const sessionId=this.speakingTurn;
@@ -824,7 +829,8 @@ export class PocketRuntime {
       // A clean idle eviction is not an explicit Stop all. Don't re-arm after
       // an interrupted checkpoint with pending work or display cleanup.
       const idle=!this.mainPaused&&!this.mainInterrupted&&!this.busy&&!this.pumping&&!this.deliveryTransaction
-        &&!this.inbox.length&&!this.stoppingAll&&!this.releaseRetries.size
+        &&!this.inbox.length&&!this.stoppingAll&&!this.releaseRetries.size&&!this.observing
+        &&!this.pendingDisplays.size&&!this.nativeDisplays.size
         &&!this.runtime.listConversations().some(c=>c.currentGeneration||c.isStopping);
       if(this.pendingSave){clearTimeout(this.pendingSave);this.pendingSave=undefined;}
       persisted=await this.stopAll();
@@ -893,7 +899,7 @@ export class PocketRuntime {
       // Queued workers may not have a session yet, but their first checkpoint must already own a unique archive scope.
       for(const worker of workers)if(!this.workerHistoryOwners.has(worker.conversationId))
         this.workerHistoryOwners.set(worker.conversationId,worker.conversationId+'@'+randomUUID());
-      let state:any={version:1,mainThreadId:this.mainThreadId,workerHistoryOwners:Object.fromEntries(this.workerHistoryOwners),workerMainThreads:Object.fromEntries(this.workerMainThreads),config:this.config,providerRevision:this.credentials.providerRevision,busy:this.busy,lastError:this.lastError,mainPaused:this.mainPaused,totalStarts:this.totalStarts,personalInstructions:this.personalInstructions,mainMessages:stripImages(this.main.messages),workers,workerMessages,workerReasoningProofs:Object.fromEntries(this.workerReasoningProofs),inbox:this.inbox.filter(item=>item.inputSource!=='hands-free'),delivered:[...this.delivered],mainTurns:this.mainTurns,observationPending:this.observationPending};
+      let state:any={version:1,mainThreadId:this.mainThreadId,workerHistoryOwners:Object.fromEntries(this.workerHistoryOwners),workerMainThreads:Object.fromEntries(this.workerMainThreads),config:this.config,providerRevision:this.credentials.providerRevision,busy:this.busy,lastError:this.lastError,mainPaused:this.mainPaused,mainInterrupted:this.mainInterrupted,totalStarts:this.totalStarts,personalInstructions:this.personalInstructions,mainMessages:stripImages(this.main.messages),workers,workerMessages,workerReasoningProofs:Object.fromEntries(this.workerReasoningProofs),inbox:this.inbox.filter(item=>item.inputSource!=='hands-free'),delivered:[...this.delivered],mainTurns:this.mainTurns,observationPending:this.observationPending};
       let serialized=this.redactCheckpoint(state);
       if(utf8Bytes(serialized)>MAX_DURABLE_CHECKPOINT_BYTES) {
         const compactWorkers:any={};

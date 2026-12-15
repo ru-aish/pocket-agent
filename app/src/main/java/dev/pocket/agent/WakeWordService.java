@@ -21,6 +21,7 @@ import android.os.IBinder;
 import android.os.Looper;
 import java.util.Arrays;
 import java.util.UUID;
+import org.json.JSONObject;
 
 /** Owns the user-armed microphone. A wake passes a single event, never its audio. */
 public final class WakeWordService extends Service {
@@ -34,6 +35,7 @@ public final class WakeWordService extends Service {
     private static volatile WakeWordService running;
     private static long generation;
     private static int enrollment;
+    private static String pendingDeepgramStart;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable rearm = this::listen;
     private volatile AudioRecord microphone;
@@ -41,10 +43,11 @@ public final class WakeWordService extends Service {
     private volatile float threshold = JarvisDetector.DEFAULT_THRESHOLD;
     private WakeAcknowledgementSound sound;
     private WakeRequest request;
-    private String engine;
+    private String engine, recipient;
     private boolean pause, settling;
     private final SharedPreferences.OnSharedPreferenceChangeListener preferences = (prefs, key) -> {
-        if (running == this && ("voiceEngine".equals(key) || "secret".equals(key) || "mode".equals(key)))
+        if (running == this && ("voiceEngine".equals(key) || "secret".equals(key) || "mode".equals(key)
+                || ("encrypted".equals(key) && !recipient.equals(mainRecipient(this)))))
             disableImmediately(this);
     };
     private final BroadcastReceiver notificationAvailability = new BroadcastReceiver() {
@@ -57,11 +60,40 @@ public final class WakeWordService extends Service {
         return context.getSharedPreferences("pocket-ui", MODE_PRIVATE).getString("voiceEngine", "system");
     }
 
+    // Keep secrets in the credential store. A revision identifies the active recipient,
+    // and does not change on ordinary OAuth rotation for the same account.
+    static String mainRecipient(Context context) {
+        try {
+            JSONObject config = new CredentialStore(context).get();
+            String mode = config.optString("authMode");
+            boolean configured = switch (mode) {
+                case "scripted" -> BuildConfig.DEBUG && CredentialStore.isEmulator();
+                case "codex-account" -> !config.optString("accessToken").isEmpty();
+                default -> !mode.isEmpty() && !config.optString("apiKey").isEmpty();
+            };
+            return configured ? config.optString("providerRevision") : "";
+        } catch (Exception unavailable) { return ""; }
+    }
+
     static void arm(Context context) {
         if (running != null || AgentService.isStopping()) return;
+        if (mainRecipient(context).isEmpty()) {
+            android.widget.Toast.makeText(context, "Connect your main chat model in AI & model first",
+                android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
+        NotificationManager manager = context.getSystemService(NotificationManager.class);
+        NotificationChannel channel = manager.getNotificationChannel(CHANNEL);
+        if (!manager.areNotificationsEnabled() || (channel != null && channel.getImportance() == NotificationManager.IMPORTANCE_NONE)) {
+            android.widget.Toast.makeText(context, "Allow the Hey Jarvis notification channel to start listening",
+                android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
         if (!AgentService.isRunning()) context.startForegroundService(
             new Intent(context, AgentService.class).setAction(AgentService.ACTION_START));
-        context.startForegroundService(new Intent(context, WakeWordService.class)
+        // The visible Activity may start this service normally. Once the arm
+        // token and permissions are verified, onStartCommand promotes it.
+        context.startService(new Intent(context, WakeWordService.class)
             .setAction(ACTION_ENABLE).putExtra("arm", ++generation));
     }
 
@@ -75,7 +107,18 @@ public final class WakeWordService extends Service {
         return running != null && running.sound != null && running.sound.play();
     }
 
+    static boolean deepgramStartPending() { return pendingDeepgramStart != null; }
+
+    static void discardDeepgramStart(String id) {
+        if (id == null || !id.equals(pendingDeepgramStart)) return;
+        pendingDeepgramStart = null;
+        WakeRequest pending = running == null ? null : running.request;
+        if (pending != null && id.equals(pending.id)) pending.complete(null);
+    }
+
     static WakeRequest claim(String id, Runnable close) {
+        if (id == null || !id.equals(pendingDeepgramStart)) return null;
+        pendingDeepgramStart = null;
         WakeRequest pending = running == null ? null : running.request;
         if (pending == null || !pending.active() || !pending.id.equals(id) || pending.cancel != null
                 || !"deepgram".equals(pending.engine())) return null;
@@ -101,6 +144,8 @@ public final class WakeWordService extends Service {
             catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
         }
     }
+
+    static void retryListening() { if (running != null) running.listen(); }
 
     static void resumeAfterConversation(Context context) {
         if (running != null) { running.pause = false; running.listen(); }
@@ -144,13 +189,15 @@ public final class WakeWordService extends Service {
         if (running != null) return START_NOT_STICKY;
         try {
             engine = engine(this);
+            recipient = mainRecipient(this);
+            if (recipient.isEmpty()) { stopSelf(startId); return START_NOT_STICKY; }
             threshold = WakeWordSettings.threshold(this);
             startForeground(NOTIFICATION, notification("Checking local wake word"),
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE | ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
             sound = new WakeAcknowledgementSound(this);
             running = this;
             AgentService.publishShared(this, Json.obj("type", "wake_status", "enabled", true));
-            for (String name : new String[]{"pocket-ui","voice_stt","voice-credentials","groq-voice-credentials"})
+            for (String name : new String[]{"pocket-ui","voice_stt","voice-credentials","groq-voice-credentials","provider-secrets"})
                 getSharedPreferences(name, MODE_PRIVATE).registerOnSharedPreferenceChangeListener(preferences);
             listen();
         } catch (RuntimeException denied) { shutdown(); stopSelf(startId); }
@@ -219,7 +266,10 @@ public final class WakeWordService extends Service {
                     throw new IllegalStateException("Input unavailable");
                 microphone = record;
             }
-            main.post(() -> { if (reader == current) show("Listening on this phone"); });
+            main.post(() -> {
+                if (reader == current) show(AgentService.wakePaused() ? "Pocket paused · Send a chat message to resume"
+                    : "Listening on this phone");
+            });
             while (reader == current) {
                 int count = record.read(block, 0, block.length, AudioRecord.READ_BLOCKING);
                 if (reader != current) break;
@@ -251,8 +301,13 @@ public final class WakeWordService extends Service {
     }
 
     private void detected() {
+        if (pause || enrollment != 0 || VoiceListeningService.isRunning() || SubscriptionVoiceService.isActive()) return;
         String thread = AgentService.wakeThread();
-        if (!thread.matches("[a-f0-9-]{36}") || !permitted() || !engine.equals(engine(this))) {
+        if (!permitted() || !engine.equals(engine(this)) || !recipient.equals(mainRecipient(this))) {
+            disableImmediately(this);
+            return;
+        }
+        if (AgentService.wakePaused() || !thread.matches("[a-f0-9-]{36}")) {
             listen();
             return;
         }
@@ -262,16 +317,23 @@ public final class WakeWordService extends Service {
         wake.status("Hey Jarvis detected · preparing voice");
         try {
             if ("deepgram".equals(engine)) {
-                // Wait for streaming or Android speech input to report that it is
-                // ready before cueing. The trigger's audio has already been cleared.
+                // The trigger's audio is already cleared; the manual voice
+                // service claims only this one-use request ID.
+                pendingDeepgramStart = wake.id;
                 if (startService(SubscriptionVoiceSettings.wakeIntent(this)
-                        .putExtra(EXTRA_REQUEST, wake.id)) == null) wake.complete("Voice unavailable");
+                        .putExtra(EXTRA_REQUEST, wake.id)) == null) {
+                    pendingDeepgramStart = null;
+                    wake.complete("Voice unavailable");
+                }
             } else {
                 HandsFreeSpeech speech = new HandsFreeSpeech(this, wake, WakeWordService::playAcknowledgement);
                 wake.cancel = speech::close;
                 speech.start();
             }
-        } catch (RuntimeException denied) { wake.complete("Android could not start voice"); }
+        } catch (RuntimeException denied) {
+            if (wake.id.equals(pendingDeepgramStart)) pendingDeepgramStart = null;
+            wake.complete("Android could not start voice");
+        }
     }
 
     final class WakeRequest implements HandsFreeSpeech.Turn {
@@ -287,6 +349,9 @@ public final class WakeWordService extends Service {
         void timeout(long ms) { main.removeCallbacks(expiry); if (active()) main.postDelayed(expiry, ms); }
         @Override public void submit(String session, String text) {
             if (!active() || submitted) return;
+            if (!recipient.equals(mainRecipient(WakeWordService.this))) {
+                disableImmediately(WakeWordService.this); return;
+            }
             if (text == null || text.trim().isEmpty() || text.length() > 50_000) { complete("No usable speech"); return; }
             submitted = true;
             timeout(120_000);
@@ -316,7 +381,7 @@ public final class WakeWordService extends Service {
         retire();
         if (request != null) request.complete(null);
         main.removeCallbacksAndMessages(null);
-        for (String name : new String[]{"pocket-ui","voice_stt","voice-credentials","groq-voice-credentials"})
+        for (String name : new String[]{"pocket-ui","voice_stt","voice-credentials","groq-voice-credentials","provider-secrets"})
             getSharedPreferences(name, MODE_PRIVATE).unregisterOnSharedPreferenceChangeListener(preferences);
         if (sound != null) { sound.close(); sound = null; }
         stopForeground(STOP_FOREGROUND_REMOVE);
