@@ -595,9 +595,16 @@ export class PocketRuntime {
             ||typeof cmd.voiceSessionId!=='string'||!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(cmd.voiceSessionId)
             ||this.handsFreeSessions.has(cmd.voiceSessionId)))
           throw Error('Hands-free request is no longer valid for this chat');
-        if(handsFree&&(typeof cmd.handsFreeProviderRevision!=='string'||!cmd.handsFreeProviderRevision
-            ||cmd.handsFreeProviderRevision!==this.credentials.providerRevision))
-          return JSON.stringify({ok:false,code:'wake_provider_changed',error:'Main agent connection changed; re-enable hands-free voice'});
+        if(handsFree) {
+          // The Node handler may execute after the settings write but before its
+          // configure command. Check the durable recipient at acceptance as well
+          // as the credentials actually loaded in this agent.
+          const revision=cmd.handsFreeProviderRevision;
+          let currentRevision:unknown;
+          try {currentRevision=this.call('credentials.get',{})?.providerRevision;} catch {}
+          if(typeof revision!=='string'||!revision||revision!==this.credentials.providerRevision||revision!==currentRevision)
+            return JSON.stringify({ok:false,code:'wake_provider_changed',error:'Main agent connection changed; re-enable hands-free voice'});
+        }
         if(handsFree&&(this.mainPaused||this.mainInterrupted))
           return JSON.stringify({ok:false,code:'wake_paused',error:'Send a message in chat to resume Pocket'});
         if(handsFree&&(this.busy||this.inbox.length||this.stoppingAll))

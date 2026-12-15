@@ -933,6 +933,11 @@ test('hands-free input rejects stale, malformed, busy or paused sends and does n
    assert.equal(dispatch(invalid).ok,false);
  assert.equal(dispatch({...send,handsFreeProviderRevision:'a different recipient'}).code,'wake_provider_changed');
  assert.equal(dispatch({...send,handsFreeProviderRevision:undefined}).code,'wake_provider_changed');
+ const currentCredentials=bridge.credentials;
+ // A settings write can overtake the queued native send before configure runs.
+ bridge.credentials={...currentCredentials,providerRevision:'saved new recipient'};
+ assert.equal(dispatch(send).code,'wake_provider_changed');
+ bridge.credentials=currentCredentials;
  assert.equal(runtime.state().messages.length,0);
  runtime.busy=true;
  assert.equal(dispatch(send).ok,false);
