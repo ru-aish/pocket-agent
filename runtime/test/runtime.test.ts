@@ -10,7 +10,7 @@ import {memoryTools} from '../src/memory.js';
 import {ensureCodexCredentials} from '../src/codex-auth.js';
 
 class Bridge implements NativeBridge {
- state:any={};events:any[]=[];tools:any[]=[];credentials:any={authMode:'scripted'};
+ state:any={};events:any[]=[];tools:any[]=[];credentials:any={authMode:'scripted',providerRevision:'fixture-provider-v1'};
  call(method:string,argsJson:string):string {
   const args=JSON.parse(argsJson);let result:any;
   if(method==='credentials.get')result=this.credentials;
@@ -838,7 +838,8 @@ test('voice-scoped interruption aborts only its matching turn and removes stale 
 });
 
 const handsFreeCommand=(runtime:PocketRuntime,text:string,voiceSessionId='a85eb345-d522-4fa3-a00b-a7efdf0c9571')=>({
- action:'send',inputSource:'voice',handsFreeThreadId:runtime.state().mainThreadId,voiceSessionId,text,
+ action:'send',inputSource:'voice',handsFreeThreadId:runtime.state().mainThreadId,
+ handsFreeProviderRevision:(runtime as any).credentials.providerRevision,voiceSessionId,text,
 });
 
 test('hands-free speech uses main tools and streams its own answer with source provenance',async()=>{
@@ -869,27 +870,33 @@ test('hands-free speech uses main tools and streams its own answer with source p
  assert.equal(JSON.parse(runtime.dispatch(JSON.stringify(send))).ok,false,'duplicate delivery cannot run tools twice');
 });
 
-test('hands-free reply speaks a completed output item even with no streaming delta',async()=>{
+for(const streamedPreamble of [false,true])test(
+ 'hands-free speaks a final-only output item'+(streamedPreamble?' after a streamed preamble and tool call':''),async()=>{
  const bridge=new Bridge(),runtime=new PocketRuntime(bridge);
  const send=handsFreeCommand(runtime,'speak this result only');
+ const preamble='I will check that.';
  const output='A completed response with no text delta.';
+ let calls=0;
  runtime.main.agent.streamFunction=((model:any)=>{
    const stream=new AssistantMessageEventStream();
-   const response:any={role:'assistant',content:[{type:'text',text:output}],api:model.api,provider:model.provider,
-      model:model.id,stopReason:'stop',timestamp:Date.now(),
+   const first=calls++===0&&streamedPreamble,text=first?preamble:output;
+   const response:any={role:'assistant',content:[{type:'text',text}],api:model.api,provider:model.provider,
+      model:model.id,stopReason:first?'toolUse':'stop',timestamp:Date.now(),
       usage:{input:0,output:0,cacheRead:0,cacheWrite:0,totalTokens:0,cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}}};
+   if(first)response.content.push({type:'toolCall',id:'script-check',name:'phone_capabilities',arguments:{}});
    queueMicrotask(()=>{
      stream.push({type:'start',partial:response});
-     stream.push({type:'text_end',contentIndex:0,content:output,partial:response});
-     stream.push({type:'done',reason:'stop',message:response});
+     if(first)stream.push({type:'text_delta',contentIndex:0,delta:text,partial:response});
+     stream.push({type:'text_end',contentIndex:0,content:text,partial:response});
+     stream.push({type:'done',reason:response.stopReason,message:response});
      stream.end();
    });
    return stream;
  }) as typeof runtime.main.agent.streamFunction;
  command(runtime,send);
  await until(()=>bridge.events.some(e=>e.sessionId===send.voiceSessionId&&e.type==='voice_end'));
- assert.deepEqual(bridge.events.filter(e=>e.sessionId===send.voiceSessionId).map(e=>[e.type,e.text]),
-   [['voice_delta',output],['voice_end',undefined]]);
+ assert.deepEqual(bridge.events.filter(e=>e.sessionId===send.voiceSessionId).map(e=>[e.type,e.text?.trim()]),
+   [...(streamedPreamble?[['voice_delta',preamble]]:[]),['voice_delta',output],['voice_end',undefined]]);
  assert.ok(runtime.state().messages.some((m:any)=>m.role==='assistant'&&m.text===output));
 });
 
@@ -924,6 +931,9 @@ test('hands-free input rejects stale, malformed, busy or paused sends and does n
  const dispatch=(cmd:any)=>JSON.parse(runtime.dispatch(JSON.stringify(cmd)));
  for(const invalid of [old,{...send,inputSource:'typed'},{...send,conversationId:'worker'},{...send,voiceSessionId:''}])
    assert.equal(dispatch(invalid).ok,false);
+ assert.equal(dispatch({...send,handsFreeProviderRevision:'a different recipient'}).code,'wake_provider_changed');
+ assert.equal(dispatch({...send,handsFreeProviderRevision:undefined}).code,'wake_provider_changed');
+ assert.equal(runtime.state().messages.length,0);
  runtime.busy=true;
  assert.equal(dispatch(send).ok,false);
  runtime.busy=false;

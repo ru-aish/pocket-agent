@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Private evaluation only. No APK installation, microphone access, or model download.
 set -euo pipefail
-if [[ $# != 2 || ! $1 =~ ^emulator-[0-9]+$ || ! -f $2 || ${POCKET_LOCAL_WAKE:-} != 1 ||
+if [[ $# != 2 || ! $1 =~ ^[[:alnum:]][[:alnum:]_.-]*$ || ! -f $2 || ${POCKET_LOCAL_WAKE:-} != 1 ||
     -n ${CI:-}${GITHUB_ACTIONS:-}${RUNNER_ENVIRONMENT:-}${GITLAB_CI:-}${JENKINS_URL:-}${BUILDKITE:-} ]]; then
-    echo 'Usage (local only): POCKET_LOCAL_WAKE=1 scripts/provision-rs1.sh emulator-NNNN /private/path/spring.jck' >&2
+    echo 'Usage (local only): POCKET_LOCAL_WAKE=1 scripts/provision-rs1.sh DEVICE_SERIAL /private/path/spring.jck' >&2
     exit 2
 fi
 
@@ -16,10 +16,20 @@ pack=$2
     echo 'Not the pinned Spring pack' >&2
     exit 1
 }
-[[ $(device "$serial" shell getprop ro.kernel.qemu | tr -d '\r') == 1 ]] || {
-    echo 'An isolated emulator is required' >&2
+if [[ ! $serial =~ ^emulator-[0-9]+$ && ${POCKET_PRIVATE_PHONE:-} != 1 ]]; then
+    echo 'For your own USB-connected test phone only, also set POCKET_PRIVATE_PHONE=1' >&2
     exit 1
-}
+fi
+qemu=$(device "$serial" shell getprop ro.kernel.qemu | tr -d '\r')
+if [[ $serial =~ ^emulator-[0-9]+$ ]]; then
+    [[ $qemu == 1 ]] || { echo 'Could not verify an isolated emulator' >&2; exit 1; }
+else
+    [[ -z $qemu || $qemu == 0 ]] || { echo 'Could not verify a physical test phone' >&2; exit 1; }
+    # The device must be reachable by the explicit USB transport, not TCP/Wi-Fi
+    # ADB or a chosen default device.
+    transport=$(adb devices -l | awk -v serial="$serial" '$1 == serial && $2 == "device" && $0 ~ /(^|[[:space:]])usb:/ {print $1}')
+    [[ $transport == "$serial" ]] || { echo 'An authorized USB test phone is required' >&2; exit 1; }
+fi
 
 temp="no_backup/spring.jck.part.$$"
 cleanup() { device "$serial" shell run-as "$package" rm -f "$temp" >/dev/null 2>&1 || true; }

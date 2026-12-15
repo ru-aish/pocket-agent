@@ -338,18 +338,22 @@ public final class WakeWordService extends Service {
 
     final class WakeRequest implements HandsFreeSpeech.Turn {
         final String threadId;
+        final String providerRevision;
         private final String id = UUID.randomUUID().toString();
         private final Runnable expiry = () -> complete("Voice timed out");
         private Runnable cancel;
         private boolean submitted;
-        WakeRequest(String threadId) { this.threadId = threadId; }
+        WakeRequest(String threadId) {
+            this.threadId = threadId;
+            this.providerRevision = recipient;
+        }
         @Override public String engine() { return engine; }
         @Override public boolean active() { return running == WakeWordService.this && request == this && permitted(); }
         @Override public void status(String text) { if (active()) show(text); }
         void timeout(long ms) { main.removeCallbacks(expiry); if (active()) main.postDelayed(expiry, ms); }
         @Override public void submit(String session, String text) {
             if (!active() || submitted) return;
-            if (!recipient.equals(mainRecipient(WakeWordService.this))) {
+            if (!providerRevision.equals(mainRecipient(WakeWordService.this))) {
                 disableImmediately(WakeWordService.this); return;
             }
             if (text == null || text.trim().isEmpty() || text.length() > 50_000) { complete("No usable speech"); return; }

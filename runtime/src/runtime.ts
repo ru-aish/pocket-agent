@@ -71,6 +71,7 @@ export class PocketRuntime {
   private speakingTurn:string|null=null;
   private handsFreeTurn=false;
   private voiceTextEmitted=false;
+  private voiceMessageTextEmitted=false;
   private readonly handsFreeSessions=new Set<string>();
   private observationPending:string[]=[];
   private observing=false;
@@ -268,9 +269,11 @@ export class PocketRuntime {
       if(event.type==='agent_end')session.dropPriorImages();
       if(event.type==='tool_execution_start')this.emit({type:'log',owner,tool:event.toolName,message:'Tool started'});
       if(event.type==='tool_execution_end')this.emit({type:'log',owner,tool:event.toolName,message:event.isError?'Tool failed':'Tool finished'});
+      if(owner==='main'&&this.speakingTurn&&event.type==='message_start'&&event.message.role==='assistant')
+        this.voiceMessageTextEmitted=false;
       if(owner==='main' && this.speakingTurn && event.type==='message_update' && event.assistantMessageEvent.type==='text_delta') {
         const text=event.assistantMessageEvent.delta;
-        if(text.trim())this.voiceTextEmitted=true;
+        if(text.trim())this.voiceTextEmitted=this.voiceMessageTextEmitted=true;
         this.emit({type:'voice_delta',sessionId:this.speakingTurn,text});
       }
     });
@@ -428,7 +431,7 @@ export class PocketRuntime {
         this.busy=true;this.lastError=null;this.mainTurns++;
         this.speakingTurn=typeof item.voiceSessionId==='string'&&/^[a-f0-9-]{36}$/.test(item.voiceSessionId)?item.voiceSessionId:null;
         this.handsFreeTurn=item.type==='user'&&item.inputSource==='hands-free';
-        this.voiceTextEmitted=false;
+        this.voiceTextEmitted=this.voiceMessageTextEmitted=false;
         this.main.agent.state.messages=[...this.main.messages,{role:'user',content:[{type:'text',text:prompt}],timestamp:Date.now(),...(item.type==='user'?{inputSource:this.handsFreeTurn?'hands-free':item.inputSource==='voice'?'voice':'typed'}:{})}];
         this.injectMemory(this.main,'main',prompt);
         // Never begin inference until queue removal, transcript delivery and the exact
@@ -451,11 +454,11 @@ export class PocketRuntime {
           await this.main.continue();
           const last=this.main.messages.at(-1);
           if(last?.role==='assistant'&&last.stopReason==='error')this.reportError(last.errorMessage??'Provider request failed');
-          else if(this.handsFreeTurn&&this.speakingTurn&&!this.voiceTextEmitted&&last?.role==='assistant'
+          else if(this.handsFreeTurn&&this.speakingTurn&&!this.voiceMessageTextEmitted&&last?.role==='assistant'
               &&(last.stopReason==='stop'||last.stopReason==='length')) {
             // Some providers return a complete output item without a delta.
             const finalText=messageText(last);
-            if(finalText.trim())this.emit({type:'voice_delta',sessionId:this.speakingTurn,text:finalText});
+            if(finalText.trim())this.emit({type:'voice_delta',sessionId:this.speakingTurn,text:(this.voiceTextEmitted?'\n':'')+finalText});
           } else if(!this.handsFreeTurn&&item.type==='user'&&typeof item.text==='string')this.queueObservation(item.text);
         }catch(e){this.reportError(e);}
         finally {
@@ -592,6 +595,9 @@ export class PocketRuntime {
             ||typeof cmd.voiceSessionId!=='string'||!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(cmd.voiceSessionId)
             ||this.handsFreeSessions.has(cmd.voiceSessionId)))
           throw Error('Hands-free request is no longer valid for this chat');
+        if(handsFree&&(typeof cmd.handsFreeProviderRevision!=='string'||!cmd.handsFreeProviderRevision
+            ||cmd.handsFreeProviderRevision!==this.credentials.providerRevision))
+          return JSON.stringify({ok:false,code:'wake_provider_changed',error:'Main agent connection changed; re-enable hands-free voice'});
         if(handsFree&&(this.mainPaused||this.mainInterrupted))
           return JSON.stringify({ok:false,code:'wake_paused',error:'Send a message in chat to resume Pocket'});
         if(handsFree&&(this.busy||this.inbox.length||this.stoppingAll))

@@ -84,7 +84,8 @@ public final class AgentService extends Service {
             try {
                 if(host!=null&&host.terminalFailure())startup=host.recover();
                 JSONObject command = new JSONObject(value == null ? "{}" : value);
-                if (command.has("handsFreeThreadId")) throw new IllegalArgumentException("Not a native wake request");
+                if (command.has("handsFreeThreadId") || command.has("handsFreeProviderRevision"))
+                    throw new IllegalArgumentException("Not a native wake request");
                 String action = command.optString("action");
                 if ("open_main".equals(action) || "new_main".equals(action) || "stop_main".equals(action))
                     WakeWordService.stopTurn();
@@ -139,12 +140,18 @@ public final class AgentService extends Service {
                 return;
             }
             service.host.dispatch(Json.obj("action", "send", "inputSource", "voice",
-                "handsFreeThreadId", wake.threadId, "voiceSessionId", session, "text", text))
+                "handsFreeThreadId", wake.threadId, "handsFreeProviderRevision", wake.providerRevision,
+                "voiceSessionId", session, "text", text))
                 .whenComplete((response, error) -> service.main.post(() -> {
                     if (!wake.active()) return;
-                    if (response != null && "wake_paused".equals(response.optString("code")))
-                        wake.complete("Pocket paused · Send a chat message to resume");
-                    else if (error != null || response == null || !response.optBoolean("ok"))
+                    String code = response == null ? "" : response.optString("code");
+                    if ("wake_paused".equals(code)) wake.complete("Pocket paused · Send a chat message to resume");
+                    else if ("wake_provider_changed".equals(code)) {
+                        wake.complete("Chat connection changed · Re-enable Hey Jarvis after checking AI & model");
+                        WakeWordService.disableImmediately(service);
+                        android.widget.Toast.makeText(service, "Hey Jarvis stopped because the chat connection changed.",
+                            android.widget.Toast.LENGTH_LONG).show();
+                    } else if (error != null || response == null || !response.optBoolean("ok"))
                         wake.complete("Pocket could not accept the request. Check chat and try again.");
                 }));
         }));

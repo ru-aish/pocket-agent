@@ -11,13 +11,19 @@
 
 Ordinary installs without a private evaluation pack retain the existing openWakeWord detector. It listens at 16 kHz mono with 80 ms frames and a default 75% confidence threshold. The adjustable threshold and optional enrollment affect this legacy detector; they do not affect the pinned Spring evaluation model.
 
-Spring (Phase 115) is limited to authorized private testing on a disposable preview/debug emulator. Public and release builds do not contain or download a Spring pack. Download the x86_64 preview APK and test APK from GitHub Actions, verify their source commit and checksums, and install only in the isolated test emulator. If you are already authorized to use the private pack:
+Spring (Phase 115) is for authorized private testing in the isolated debug Preview app, on an emulator or your own USB-connected Android phone. Public and release builds do not contain or download a Spring pack. Verify the debug Preview APK's source commit and checksums before installing it on a test device. If you already have and are authorized to use the private pack:
 
 ```sh
 POCKET_LOCAL_WAKE=1 scripts/provision-rs1.sh emulator-NNNN /private/path/spring.jck
 ```
 
-The helper puts the verified pack in the preview app's private no-backup storage, not an APK asset. It does not enable the mic. An invalid pack is rejected before microphone capture instead of silently selecting the legacy detector. Do not commit the pack, upload it to CI, or distribute it. See the [Spring notice](rs1/NOTICE).
+For your own non-rooted USB test phone, install the matching ARM64 or universal debug Preview APK. Stop wake listening first, then run:
+
+```sh
+POCKET_LOCAL_WAKE=1 POCKET_PRIVATE_PHONE=1 scripts/provision-rs1.sh USB_DEVICE_SERIAL /private/path/spring.jck
+```
+
+The helper puts the verified pack in the debug Preview app's private no-backup storage, not an APK asset. It does not enable the mic. An invalid pack is rejected before microphone capture instead of silently selecting the legacy detector. Do not commit the pack, upload it to CI, or distribute it. See the [Spring notice](rs1/NOTICE).
 
 ## Enrollment limitation
 
