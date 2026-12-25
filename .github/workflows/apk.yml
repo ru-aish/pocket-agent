@@ -147,9 +147,7 @@ jobs:
             # silently selected only the first comma-separated class in this project.
             timeout 300 adb -s "$serial" shell am instrument -w -r -e class 'dev.pocket.agent.DevBridgeDeviceTest,dev.pocket.agent.RemoteControlSettingsDeviceTest,dev.pocket.agent.RemoteDisplayPrivacyDeviceTest,dev.pocket.agent.NativeUiDeviceTest#remoteControlOpensFromCurrentWebSettingsWithoutArmingAccess' dev.pocket.agent.test/androidx.test.runner.AndroidJUnitRunner > emulator-diagnostics/remote-control-instrumentation.txt
             cat emulator-diagnostics/remote-control-instrumentation.txt
-            for cls in DevBridgeDeviceTest RemoteControlSettingsDeviceTest RemoteDisplayPrivacyDeviceTest NativeUiDeviceTest; do
-              grep -F "INSTRUMENTATION_STATUS: class=dev.pocket.agent.$cls" emulator-diagnostics/remote-control-instrumentation.txt >/dev/null
-            done
+            for cls in DevBridgeDeviceTest RemoteControlSettingsDeviceTest RemoteDisplayPrivacyDeviceTest NativeUiDeviceTest; do grep -F "INSTRUMENTATION_STATUS: class=dev.pocket.agent.$cls" emulator-diagnostics/remote-control-instrumentation.txt >/dev/null || exit 1; done
             grep -Eq 'OK \([1-9][0-9]* tests?\)' emulator-diagnostics/remote-control-instrumentation.txt
             ! grep -F 'FAILURES!!!' emulator-diagnostics/remote-control-instrumentation.txt
       - name: Record skipped device validation
