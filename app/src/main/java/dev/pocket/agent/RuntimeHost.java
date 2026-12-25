@@ -44,6 +44,56 @@ public final class RuntimeHost implements AutoCloseable {
     private int durableSaveExpected=-1, durableSaveReceived, durableSaveBytes;
     private CompletableFuture<JSONObject> gate;
     private final java.util.Map<String, CompletableFuture<JSONObject>> debugPending = new java.util.HashMap<>();
+    private final java.util.Map<String,RemoteSession> remotePending=new java.util.HashMap<>();
+    private static final String REMOTE_OWNER_PREFIX="remote-mcp:";
+    private static final class RemoteSession {
+        final String id;
+        final java.util.concurrent.atomic.AtomicBoolean busy=new java.util.concurrent.atomic.AtomicBoolean();
+        volatile CompletableFuture<JSONObject> pending;
+        RemoteSession(String id){this.id=id;}
+    }
+    private final java.util.concurrent.atomic.AtomicReference<RemoteSession> remoteSession=new java.util.concurrent.atomic.AtomicReference<>();
+    private final java.util.Set<String> usedRemoteSessions=new java.util.HashSet<>();
+    synchronized boolean beginRemoteSession(String sessionId) {
+        if(!BuildConfig.DEVELOPMENT_TOOLS || closed || closing || sessionId==null ||
+            !sessionId.matches("[a-f0-9-]{36}") || usedRemoteSessions.contains(sessionId) ||
+            usedRemoteSessions.size()>=10000 || remoteSession.get()!=null)return false;
+        usedRemoteSessions.add(sessionId);
+        remoteSession.set(new RemoteSession(sessionId));
+        return true;
+    }
+    private boolean remoteLocked() {
+        android.app.KeyguardManager keyguard=context.getSystemService(android.app.KeyguardManager.class);
+        return keyguard==null || keyguard.isDeviceLocked() || keyguard.isKeyguardLocked();
+    }
+    private boolean remoteAllowed(String name,JSONObject args,boolean internalDispatch) {
+        if(args.has("display_target") && !"virtual".equals(args.optString("display_target")))return false;
+        return switch(name) {
+            case "phone_capabilities","phone_apps" -> args.length()==0;
+            case "phone_observe","phone_act" -> true;
+            case "phone_open_app" -> !context.getPackageName().equals(args.optString("package_name"));
+            case "phone_screen" -> args.length()==1 && ("release".equals(args.optString("action")) ||
+                (internalDispatch && "acquire".equals(args.optString("action"))));
+            case "phone_shell" -> {
+                String action=args.optString("action");
+                yield ("acquire".equals(action)||"release".equals(action)) ? args.length()==1 :
+                    "capture".equals(action) && (args.length()==1 || (args.length()==2 && args.has("max_image_dimension")));
+            }
+            default -> false;
+        };
+    }
+    private Object executeNativeTool(JSONObject request) throws Exception {
+        String owner=request.optString("owner","main"),name=request.getString("name");
+        JSONObject args=request.optJSONObject("args")==null?new JSONObject():request.getJSONObject("args");
+        if(owner.startsWith(REMOTE_OWNER_PREFIX)) {
+            // Internal release is always authorized, including after revocation or device lock.
+            boolean cleanup="phone_screen".equals(name)&&"release".equals(args.optString("action"))&&args.length()==1;
+            RemoteSession session=remoteSession.get();
+            if(!cleanup && (session==null || !owner.equals(REMOTE_OWNER_PREFIX+session.id) ||
+                    remoteLocked() || !remoteAllowed(name,args,true))) throw new SecurityException("Remote session unavailable");
+        }
+        return tools.execute(name,args,owner);
+    }
     private final java.util.Set<CompletableFuture<?>> pendingRequests =
         java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<>());
     private final Runnable pump = this::pumpEvents;
@@ -101,9 +151,11 @@ public final class RuntimeHost implements AutoCloseable {
         return future;
     }
     private void completePending(Throwable reason) {
+        remoteSession.set(null);
         for (CompletableFuture<?> pending : java.util.List.copyOf(pendingRequests)) pending.completeExceptionally(reason);
         for (CompletableFuture<JSONObject> pending : debugPending.values()) pending.completeExceptionally(reason);
         debugPending.clear();
+        remotePending.clear();
         if (gate != null) {gate.completeExceptionally(reason);gate=null;}
     }
     private static boolean javetFailure(Throwable error) {
@@ -221,8 +273,13 @@ public final class RuntimeHost implements AutoCloseable {
         if (type.equals("shutdown_ready")) {
             shutdownAcknowledged=true;shutdownClean=event.optBoolean("clean",false);
         } else if (type.equals("dev_tool_result")) {
-            CompletableFuture<JSONObject> pending = debugPending.remove(event.optString("requestId"));
-            if (pending != null) pending.complete(event.optJSONObject("result"));
+            String id=event.optString("requestId");
+            CompletableFuture<JSONObject> pending = debugPending.remove(id);
+            RemoteSession remote=remotePending.remove(id);
+            if(pending!=null) {
+                if(remote!=null && (remoteSession.get()!=remote || remoteLocked()))pending.completeExceptionally(new SecurityException("Remote session revoked or locked"));
+                else pending.complete(event.optJSONObject("result"));
+            }
             return;
         }
         if (type.equals("state")) {
@@ -288,7 +345,7 @@ public final class RuntimeHost implements AutoCloseable {
                 else switch (method) {
                     case "voice.preferences": result = VoiceConversationInvitation.preferences(context); break;
                     case "voice.request": result = VoiceConversationInvitation.request(context, args); break;
-                    case "tool": result = tools.execute(args.getString("name"), args.optJSONObject("args") == null ? new JSONObject() : args.getJSONObject("args"), args.optString("owner", "main")); break;
+                    case "tool": result = executeNativeTool(args); break;
                     case "memory": result = memory.run(args.getJSONObject("request"), args.getString("owner")); break;
                     case "history.search": result = new JSONObject().put("messages",store.searchHistory(args.getString("query"),args.optInt("limit",8),args.getString("owner"))); break;
                     case "history.read": result = new JSONObject().put("message",store.readHistory(args.getLong("id"),args.getString("owner"),args.optInt("offset",0),args.optInt("limit",4000))); break;
@@ -376,6 +433,58 @@ public final class RuntimeHost implements AutoCloseable {
         });
         if(!accepted)future.completeExceptionally(new IllegalStateException("Runtime thread is unavailable"));
         return future;
+    }
+    CompletableFuture<JSONObject> remoteToolCall(String sessionId,String name,JSONObject args) {
+        RemoteSession session=remoteSession.get();
+        CompletableFuture<JSONObject> future=track(new CompletableFuture<>());
+        if(session==null || !session.id.equals(sessionId) || remoteLocked() || !remoteAllowed(name,args,false) ||
+            !session.busy.compareAndSet(false,true)) {
+            future.completeExceptionally(new SecurityException("Remote session unavailable, locked, busy or denied"));return future;
+        }
+        session.pending=future;
+        future.whenComplete((value,error)->{session.pending=null;session.busy.set(false);});
+        if(remoteSession.get()!=session){future.completeExceptionally(new SecurityException("Remote session revoked"));return future;}
+        boolean accepted=handler.post(()->{
+            if(!BuildConfig.DEVELOPMENT_TOOLS || closed || closing || runtime==null ||
+                remoteSession.get()!=session || remoteLocked()) {
+                future.completeExceptionally(new SecurityException("Remote session unavailable"));return;
+            }
+            String id=java.util.UUID.randomUUID().toString();
+            debugPending.put(id,future);
+            remotePending.put(id,session);
+            try {
+                String command="PocketAgent.remoteCall("+JSONObject.quote(sessionId)+","+JSONObject.quote(id)+","+
+                    JSONObject.quote(name)+",JSON.parse("+JSONObject.quote(args.toString())+"))";
+                runtime.getExecutor(command).executeVoid();
+                runtime.await(V8AwaitMode.RunNoWait);schedulePump();
+                handler.postDelayed(()->{
+                    if(debugPending.remove(id)!=null) {
+                        remotePending.remove(id);
+                        revokeRemoteSession(sessionId);
+                        future.completeExceptionally(new java.util.concurrent.TimeoutException("Remote operation timed out; session revoked"));
+                    }
+                },35000);
+            } catch(Throwable error) {
+                debugPending.remove(id);remotePending.remove(id);revokeRemoteSession(sessionId);future.completeExceptionally(error);
+            }
+        });
+        if(!accepted)future.completeExceptionally(new IllegalStateException("Runtime unavailable"));
+        return future;
+    }
+    void revokeRemoteSession(String sessionId) {
+        RemoteSession session=remoteSession.get();
+        if(session==null || !session.id.equals(sessionId) || !remoteSession.compareAndSet(session,null))return;
+        CompletableFuture<JSONObject> pending=session.pending;
+        if(pending!=null)pending.completeExceptionally(new SecurityException("Remote session revoked"));
+        // The atomic admission gate closes synchronously; cleanup then runs on the
+        // isolate thread. An already dispatched native action cannot be undone.
+        handler.post(()->{
+            if(runtime==null||closed)return;
+            try {
+                runtime.getExecutor("PocketAgent.remoteRevoke("+JSONObject.quote(sessionId)+")").executeVoid();
+                runtime.await(V8AwaitMode.RunNoWait);schedulePump();
+            }catch(Throwable error){handleRuntimeEntryFailure("Remote display cleanup failed",error);}
+        });
     }
     /** Local instrumentation only: no exported Intent/broadcast/tool endpoint. */
     public CompletableFuture<JSONObject> runCompatibilityGate() {

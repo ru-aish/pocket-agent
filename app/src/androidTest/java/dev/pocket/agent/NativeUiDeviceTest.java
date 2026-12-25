@@ -20,6 +20,26 @@ import static org.junit.Assert.*;
 public class NativeUiDeviceTest {
     @Rule public ActivityTestRule<MainActivity> activity = new ActivityTestRule<>(MainActivity.class);
 
+    @Test public void remoteControlOpensFromCurrentWebSettingsWithoutArmingAccess() throws Exception {
+        org.junit.Assume.assumeTrue(BuildConfig.DEVELOPMENT_TOOLS);
+        wakeForUiTest();ready("typeof window.pocketRequest==='function'");
+        settings();ready("Array.from(document.querySelectorAll('.settings-row-label')).some(n=>n.textContent==='Remote Phone Control')");
+        android.app.Instrumentation instrumentation=InstrumentationRegistry.getInstrumentation();
+        android.app.Instrumentation.ActivityMonitor monitor=instrumentation.addMonitor("dev.pocket.agent.DevToolsActivity",null,false);
+        android.app.Activity remote=null;
+        try {
+            clickTextRoute("Remote Phone Control");
+            remote=instrumentation.waitForMonitorWithTimeout(monitor,10000);
+            assertNotNull("Settings should open the remote control screen",remote);
+            java.lang.reflect.Method isStopped=Class.forName("dev.pocket.agent.DevBridgeService").getDeclaredMethod("isStopped");
+            isStopped.setAccessible(true);
+            assertEquals("Opening settings must not arm remote access",Boolean.TRUE,isStopped.invoke(null));
+        } finally {
+            instrumentation.removeMonitor(monitor);
+            if(remote!=null){android.app.Activity opened=remote;instrumentation.runOnMainSync(opened::finish);}
+        }
+    }
+
     @Test public void webSettingsReuseSavedProviderProfilesWithoutRetestingUnchangedKeys() throws Exception {
         org.junit.Assume.assumeTrue(CredentialStore.isEmulator());wakeForUiTest();ready("typeof window.pocketRequest==='function'");
         MainActivity app=activity.getActivity();android.content.SharedPreferences secrets=app.getSharedPreferences("provider-secrets",0);String original=secrets.getString("encrypted",null);CredentialStore store=new CredentialStore(app);

@@ -38,6 +38,8 @@ final class NativeTools implements AutoCloseable {
     private final AndroidSystemActions system;
     private final AgentDisplayCoordinator displays;
     private final Set<String> acquiredVirtualOwners=new LinkedHashSet<>();
+    // Only a snapshot returned from an allowed remote app may drive remote input.
+    private final java.util.Map<String,String> remoteSnapshots=new java.util.concurrent.ConcurrentHashMap<>();
     private final Object displayGeneration=new Object();
     NativeTools(Context context) throws Exception {
         this.context=context.getApplicationContext();operations=new OperationStore(context);system=new AndroidSystemActions(context);displays=AgentDisplayCoordinator.shared(context);
@@ -51,10 +53,12 @@ final class NativeTools implements AutoCloseable {
     synchronized void releaseOwner(String owner) {
         displays.release(owner,displayGeneration);
         acquiredVirtualOwners.remove(owner);
+        remoteSnapshots.remove(owner);
     }
     @Override public synchronized void close() {
         displays.retireOwners(new LinkedHashSet<>(acquiredVirtualOwners),displayGeneration);
         acquiredVirtualOwners.clear();
+        remoteSnapshots.clear();
     }
     private synchronized JSONObject screenLease(JSONObject args,String owner) {
         if(args.length()!=1) return Json.failure("INVALID_ARGUMENT","Only action is accepted");
@@ -321,6 +325,12 @@ final class NativeTools implements AutoCloseable {
     private JSONObject observation(JSONObject a,String owner) throws Exception {return observation(a,owner,OBSERVATION_TEXT_BUDGET);}
     private JSONObject observation(JSONObject a,String owner,int textBudget) throws Exception {
         ControlBackend.Observation o=screen(owner,a).observe(a.optBoolean("include_image",false),a.optInt("max_image_dimension",1280),a.optInt("max_nodes",DEFAULT_OBSERVATION_NODES));
+        if(AgentDisplayCoordinator.isRemoteOwner(owner)) {
+            remoteSnapshots.remove(owner);
+            if(context.getPackageName().equals(o.packageName()))
+                throw new ControlException(UNSUPPORTED,"Pocket Agent local UI cannot be observed remotely; launch another app");
+            remoteSnapshots.put(owner,o.snapshotId());
+        }
         JSONObject bounded=boundedObservationNodes(o.nodes(),textBudget);JSONArray nodes=bounded.getJSONArray("nodes");
         JSONObject data=Json.obj("snapshot_id",o.snapshotId(),"captured_at_ms",o.capturedAtMs(),"package_name",o.packageName(),"window_id",o.windowId(),"display_target",displayTarget(a),"display_id",displays.display(owner,physical(a),displayGeneration),"coordinate_width",o.coordinateWidth(),"coordinate_height",o.coordinateHeight(),"interactive",o.interactive(),"locked",o.locked(),"nodes",nodes,"nodes_truncated",o.nodesTruncated()||bounded.getBoolean("nodes_truncated"),"image_width",o.imageWidth(),"image_height",o.imageHeight());
         JSONObject result=Json.tool(data);byte[] image=o.image();if(image!=null) result.put("images",Json.arr(Json.obj("data",Base64.encodeToString(image,Base64.NO_WRAP),"mimeType",o.imageMime())));
@@ -376,6 +386,8 @@ final class NativeTools implements AutoCloseable {
             case "phone_capabilities": return capabilities();
             case "phone_observe": return observation(a,owner);
             case "phone_act": {
+                if(AgentDisplayCoordinator.isRemoteOwner(owner)&&!a.getString("snapshot_id").equals(remoteSnapshots.remove(owner)))
+                    throw new ControlException(STALE_OBSERVATION,"Observe a permitted remote app before interacting");
                 JSONObject s=a.optJSONObject("selector");ControlBackend.Selector selector=s==null?null:new ControlBackend.Selector(string(s,"resource_id"),string(s,"text"),string(s,"description"));
                 ControlBackend.Action action=new ControlBackend.Action(ControlBackend.Kind.valueOf(a.getString("kind").toUpperCase(java.util.Locale.ROOT)),a.getString("snapshot_id"),integer(a,"x"),integer(a,"y"),integer(a,"end_x"),integer(a,"end_y"),a.optInt("duration_ms",600),string(a,"text"),a.optBoolean("replace",true),string(a,"key"),string(a,"direction"),selector);
                 ControlBackend.Result result;AccessibilityProxyBackend target=screen(owner,a);
@@ -410,9 +422,12 @@ final class NativeTools implements AutoCloseable {
                 for(ResolveInfo info:found) apps.put(Json.obj("package_name",info.activityInfo.packageName,"label",String.valueOf(info.loadLabel(context.getPackageManager()))));return Json.tool(Json.obj("apps",apps));
             }
             case "phone_open_app": {
-                String pkg=a.getString("package_name");Intent launch=context.getPackageManager().getLaunchIntentForPackage(pkg);
+                String pkg=a.getString("package_name");
+                if(AgentDisplayCoordinator.isRemoteOwner(owner)&&context.getPackageName().equals(pkg))
+                    throw new ControlException(UNSUPPORTED,"Pocket Agent local UI cannot be opened remotely");
+                Intent launch=context.getPackageManager().getLaunchIntentForPackage(pkg);
                 if(launch==null||launch.getComponent()==null) throw new ControlException(UNSUPPORTED,"No launcher component visible for this package");
-                boolean physicalTarget=physical(a);displays.launch(owner,launch,physicalTarget,displayGeneration);
+                boolean physicalTarget=physical(a);remoteSnapshots.remove(owner);displays.launch(owner,launch,physicalTarget,displayGeneration);
                 return Json.tool(Json.obj("status","requested","package_name",pkg,"display_target",displayTarget(a),"display_id",displays.display(owner,physicalTarget,displayGeneration),"message",physicalTarget?"Launch requested on the visible physical display; verify with phone_observe using display_target=physical.":"Launch requested on the private virtual display; verify with phone_observe."));
             }
             case "phone_open_url": {

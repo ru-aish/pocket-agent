@@ -27,13 +27,26 @@ No new secrets are required: this workflow uses the existing `APK_KEYSTORE_BASE6
 3. Tap **Start USB / localhost server** to bind `127.0.0.1:8767` on the phone.
 4. On Fedora, run `adb -s <device-serial> forward tcp:8767 tcp:8767` (omit `-s <device-serial>` if only one device is connected). The PC MCP endpoint is `http://127.0.0.1:8767/mcp`.
 5. USB/localhost MCP requests require no Authorization header. This is intentional for local debugging; any process that can reach the forwarded host port can control the phone, so keep the ADB forward local and stop the bridge when finished.
-6. For wireless access, first save the **ngrok authtoken** in that page (encrypted by Android Keystore), **stop the local bridge**, then select **Start wireless ngrok bridge**. On ARM64 devices the app loads a development-only ngrok native library from Maven Central, creates an ngrok HTTPS tunnel to its loopback port, and shows the resulting `https://…/mcp` URL. Tap **Copy wireless MCP bearer token** and authenticate wireless requests with `Authorization: Bearer <token>`. The MCP bearer is different from the ngrok authtoken and must never be committed or logged. Cellular/wifi must be functioning; ngrok plan limits and Android background execution still apply.
-7. Use `tools/list` for the exact main model tool schema and diagnostic tools. Read-only `debug_history` supports optional `query`, `conversationId`, `limit`, `offset`. `debug_events` supports query/limit/offset, and `debug_state` returns the last rendered state. Other tools run through the existing main-runtime tool implementations with a dedicated `dev-mcp` screen lease. Direct phone mutations require their usual operation IDs and receipts.
+6. For wireless access, open [Remote Phone Control](REMOTE_PHONE_CONTROL.md). Save the **ngrok authtoken** (encrypted locally), optionally choose remote app interaction, and explicitly toggle **Enable remote access** while local diagnostics are stopped. On ARM64 the app opens its own authenticated HTTPS tunnel and shows the MCP URL. The separate random MCP bearer is required; do not share either token in chat or logs. The assignable domain persists across restarts if supported.
+7. USB/localhost keeps the existing privileged main-runtime and diagnostic tools. Wireless has a separate restricted tool surface and session-owned virtual display; no raw remote shell, physical display, history, direct native phone mutation, or other agent access. `tools/list` shows its exact active tools. Initialize without a session header to obtain a fresh session ID; subsequent requests include that header, and tool-call IDs must be unique.
 8. **Stop development bridge** when done. To use the release APK, install the release variant with the same signing certificate. If you uninstall instead of replacing, Android deletes the app's private history.
 
 ## Security and testing
 
-The bridge is **off by default** and binds only the phone loopback. USB/localhost mode intentionally has no MCP bearer; access control is the local-device/ADB boundary, so any process that can reach the forwarded port has privileged phone access. Wireless/ngrok mode requires a random 256-bit MCP bearer for every request. Both modes reject HTTP browser Origins, limit JSON bodies to 1 MiB, bound concurrent work, reject unsupported `MCP-Protocol-Version` headers, and fall back to `2025-11-25` when an `initialize` request proposes an unsupported version. If the Android runtime is not ready, `tools/list` returns HTTP 503 rather than advertising a partial list. HTTPS/ngrok provides transport encryption; the wireless MCP bearer controls privileged remote access. Do not publish the wireless URL/token in an issue, PR, CI log or screenshot. Rotate a compromised wireless bearer using **Rotate wireless MCP bearer** after stopping the bridge; this preserves chats and invalidates the old token for subsequent wireless bridge starts. Replacing the APK does not automatically rotate it.
+The bridge is **off by default**. USB/localhost mode retains its local-device/ADB
+boundary; any process that can reach the forwarded port has privileged access.
+Wireless mode uses a separate ephemeral loopback listener and a random 256-bit
+MCP bearer, plus revocable MCP sessions. Both modes reject browser Origins,
+limit JSON bodies to 1 MiB, bound concurrent work, reject unsupported
+`MCP-Protocol-Version` headers and negotiate supported versions. Local
+`tools/list` requires ready agent runtime. Wireless advertises a restricted
+static schema and fails calls when the device/runtime is unavailable. The
+notification's emergency disconnect closes admission, cancels scoped work,
+releases the display, and closes the tunnel. An already-dispatched Android
+mutation cannot be undone. Rotate a compromised bearer while stopped; existing
+chat history is preserved. Never forward or publish the endpoint credentials.
+See [Remote Phone Control](REMOTE_PHONE_CONTROL.md) for client protocol and
+scope.
 
 Validation: `cd runtime && npm ci && npm test && npm run build`; `./gradlew -PdevEmulatorTest :app:assembleDevelopmentAndroidTest`; run `DevBridgeDeviceTest` against the development APK on the same emulator. Verify local requests succeed with no bearer, bearer-enabled mode returns 401 for missing/wrong credentials, browser Origins return 403, main-model tool names appear in `tools/list`, history search works, process-restart persistence works, release APKs contain no dev classes/ngrok, and local `adb forward` works. Wireless ngrok requires an ARM64 device; the x86_64 emulator build supports local MCP only. A real ngrok token and device connectivity are needed to verify wireless end-to-end; do not claim that path succeeded based only on compilation.
 

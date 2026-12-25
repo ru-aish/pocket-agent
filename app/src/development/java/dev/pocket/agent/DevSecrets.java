@@ -53,6 +53,27 @@ final class DevSecrets {
         }
     }
     String ngrok() throws Exception {return read("ngrok");}
-    boolean enabled() {return prefs.getBoolean("enabled",false);}
-    void enabled(boolean value) {if(!prefs.edit().putBoolean("enabled",value).commit()) throw new IllegalStateException("Settings storage failed");}
+    boolean hasNgrok() {return !prefs.getString("ngrok","").isEmpty();}
+    synchronized void forgetNgrok() throws Exception {
+        if(!prefs.edit().remove("ngrok").remove("domain").commit())
+            throw new IllegalStateException("Credential removal failed");
+    }
+    String domain() {return prefs.getString("domain","");}
+    // Only allow a DNS hostname or an exact HTTPS URL of that hostname. No
+    // credentials, custom path, port, query, numeric IP, or wildcard.
+    static String normalizeDomain(String input) throws Exception {
+        String value=input.trim();
+        if(value.isEmpty())return "";
+        java.net.URI uri=new java.net.URI(value.contains("://")?value:"https://"+value);
+        String host=uri.getHost();
+        if(!"https".equalsIgnoreCase(uri.getScheme())||host==null||uri.getPort()!=-1||
+            uri.getRawUserInfo()!=null||uri.getRawQuery()!=null||uri.getRawFragment()!=null||
+            !(uri.getRawPath().isEmpty()||uri.getRawPath().equals("/"))||host.length()>253||
+            !host.matches("(?i)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?"))
+            throw new IllegalArgumentException("Enter an HTTPS DNS hostname only");
+        return host.toLowerCase(java.util.Locale.ROOT);
+    }
+    void saveDomain(String domain) throws Exception {
+        if(!prefs.edit().putString("domain",normalizeDomain(domain)).commit())throw new IllegalStateException("Domain storage failed");
+    }
 }
