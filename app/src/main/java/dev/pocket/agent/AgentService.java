@@ -55,7 +55,7 @@ public final class AgentService extends Service {
         if (ACTION_STOP.equals(intent.getAction())) {
             stopping = true;
             if(BuildConfig.DEVELOPMENT_TOOLS)
-                stopService(new Intent().setClassName(this,"dev.pocket.agent.DevBridgeService"));
+                startService(new Intent().setClassName(this,"dev.pocket.agent.DevBridgeService").setAction("dev.pocket.agent.DEV_STOP_REMOTE"));
             VoiceConversationInvitation.cancel(this, "runtime_stopped");
             AutonomyStore.requestEnabled(this,false,error->Log.w("PocketAgent","Could not persist automation pause",error));
             if(host!=null)host.dispatch(Json.obj("action","stop_all"));

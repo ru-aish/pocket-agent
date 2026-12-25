@@ -19,6 +19,7 @@ public final class DevBridgeService extends Service {
     static final String START_PUBLIC="dev.pocket.agent.DEV_PUBLIC";
     static final String EXTRA_CONTROL="remote_control";
     static final String STOP="dev.pocket.agent.DEV_STOP";
+    static final String STOP_REMOTE="dev.pocket.agent.DEV_STOP_REMOTE";
     private static volatile String stage="stopped", publicUrl="", diagnostic="", mode="";
     private volatile DevMcpServer server;
     private static volatile DevMcpServer activeServer;
@@ -44,7 +45,6 @@ public final class DevBridgeService extends Service {
         try { DevMcpServer active=activeServer;return new JSONObject().put("stage",stage).put("mode",mode).put("publicUrl",publicUrl).put("diagnostic",diagnostic)
             .put("connected",active!=null&&active.hasRemoteSession())
             .put("callsInFlight",active==null?0:active.remoteCallsInFlight())
-            .put("inFlight",active==null?0:active.remoteCallsInFlight())
             .put("localUrl",stage.equals("local")?"http://127.0.0.1:8767/mcp":""); }
         catch(Exception error) { return new JSONObject(); }
     }
@@ -71,6 +71,11 @@ public final class DevBridgeService extends Service {
     @Override public int onStartCommand(Intent intent,int flags,int startId) {
         String action=intent==null?"":intent.getAction();
         if(STOP.equals(action)) { requestStop(); return START_NOT_STICKY; }
+        if(STOP_REMOTE.equals(action)) {
+            if(mode.equals("control")||mode.equals("view-only"))requestStop();
+            else if(starter==null)stopSelf();
+            return START_NOT_STICKY;
+        }
         if(!START_LOCAL.equals(action)&&!START_PUBLIC.equals(action))return START_NOT_STICKY;
         if(starter!=null || !isStopped()) return START_NOT_STICKY;
         boolean remote=START_PUBLIC.equals(action);

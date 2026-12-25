@@ -38,7 +38,7 @@ public final class DevToolsActivity extends Activity {
         panel.setPadding(24,24,24,24);scroll.addView(panel);
         TextView title=new TextView(this);title.setText("Remote Phone Control");title.setTextSize(24);panel.addView(title);
         TextView warning=new TextView(this);
-        warning.setText("Remote access is OFF by default. While enabled, an authenticated remote agent can view its private virtual display and, if allowed, interact with apps. A private display may still show personal data. Remote access cannot bypass your phone lock; unrestricted shell and chat history are not exposed remotely. Stop access at any time here or from the persistent notification.");
+        warning.setText("Start Shizuku and authorize Pocket Agent, and enable its Accessibility service for app interaction. Remote access is OFF by default. While enabled, an authenticated remote agent can view its private virtual display and, if allowed, launch and interact with apps. Viewing alone lists apps and captures the assigned display but cannot open another app. A private display may still show personal data. Remote access cannot bypass your phone lock; unrestricted shell and chat history are not exposed remotely. Stop access at any time here or from the persistent notification.");
         warning.setPadding(0,16,0,16);panel.addView(warning);
         status=new TextView(this);status.setTextIsSelectable(true);panel.addView(status);
         ngrok=new EditText(this);ngrok.setHint("ngrok authtoken (stored encrypted)");
@@ -79,7 +79,7 @@ public final class DevToolsActivity extends Activity {
             try{if(secrets.ngrok().trim().isEmpty()){message("Save your ngrok token first");refresh();return;}}
             catch(Exception e){message("Token unavailable");refresh();return;}
             if(!getSystemService(android.app.NotificationManager.class).areNotificationsEnabled()){
-                message("Allow notifications to enable remote access.");
+                message("Allow notifications, then enable remote access again.");
                 if(android.os.Build.VERSION.SDK_INT>=33)requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"},101);
                 refresh();return;
             }
@@ -166,7 +166,7 @@ public final class DevToolsActivity extends Activity {
         copyUrl.setEnabled(stage.equals("online")&&!info.optString("publicUrl").isEmpty());
         updating=false;
         String configured=secrets.domain();
-        try {status.setText("Status: "+stage+" · "+mode+"\nRemote client: "+(info.optBoolean("connected")?"connected":"not connected")+" · "+info.optInt("callsInFlight")+" active request(s)"+" · "+info.optInt("inFlight")+" active calls"+
+        try {status.setText("Status: "+stage+" · "+mode+"\nRemote client: "+(info.optBoolean("connected")?"connected":"not connected")+" · "+info.optInt("callsInFlight")+" active request(s)"+
             "\nNgrok token: "+(secrets.hasNgrok()?"saved":"not saved")+
             "\nAssigned domain: "+(configured.isEmpty()?"not configured":configured)+
             "\nLocal: "+info.optString("localUrl")+"\nRemote: "+info.optString("publicUrl")+"\n"+info.optString("diagnostic"));}

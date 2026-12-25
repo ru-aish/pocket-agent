@@ -125,8 +125,17 @@ jobs:
             timeout 300 ./gradlew --no-daemon -PvoiceEmulatorTest :app:connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=dev.pocket.agent.CrashResilienceDeviceTest
             adb shell settings delete global hidden_api_policy
             timeout 300 ./gradlew --no-daemon :android-platform:connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=dev.pocket.android.NativeAndroidApisTest#unavailableTraversalChildFailsClosed
-            adb uninstall dev.pocket.agent || true
-            adb uninstall dev.pocket.agent.test || true
+      - name: Exercise remote phone control on a fresh Android emulator
+        if: ${{ always() && steps.build_apks.outcome == 'success' && inputs.skip_emulator_tests != true }}
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+          script: |
+            set -e
             timeout 300 ./gradlew --no-daemon -PdevEmulatorTest :app:connectedDevelopmentAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=dev.pocket.agent.DevBridgeDeviceTest,dev.pocket.agent.RemoteControlSettingsDeviceTest,dev.pocket.agent.RemoteDisplayPrivacyDeviceTest,dev.pocket.agent.NativeUiDeviceTest#remoteControlOpensFromCurrentWebSettingsWithoutArmingAccess
       - name: Record skipped device validation
         if: inputs.skip_emulator_tests == true

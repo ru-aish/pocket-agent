@@ -31,6 +31,9 @@ public class NativeUiDeviceTest {
             clickTextRoute("Remote Phone Control");
             remote=instrumentation.waitForMonitorWithTimeout(monitor,10000);
             assertNotNull("Settings should open the remote control screen",remote);
+            java.lang.reflect.Method isStopped=Class.forName("dev.pocket.agent.DevBridgeService").getDeclaredMethod("isStopped");
+            isStopped.setAccessible(true);
+            assertEquals("Opening settings must not arm remote access",Boolean.TRUE,isStopped.invoke(null));
         } finally {
             instrumentation.removeMonitor(monitor);
             if(remote!=null){android.app.Activity opened=remote;instrumentation.runOnMainSync(opened::finish);}

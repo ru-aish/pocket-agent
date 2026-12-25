@@ -25,7 +25,9 @@ without putting the MCP bearer in chat or command history.
    python3 scripts/pocket_remote_client.py status
    python3 scripts/pocket_remote_client.py list
    python3 scripts/pocket_remote_client.py call phone_capabilities
-   python3 scripts/pocket_remote_client.py call phone_shell --arguments '{"action":"capture"}' --image-out /tmp/pocket-private-screen.png
+   python3 scripts/pocket_remote_client.py call phone_shell --arguments '{"action":"acquire"}'
+   python3 scripts/pocket_remote_client.py call phone_shell --arguments '{"action":"capture"}' --image-out /tmp/pocket-private-screen.jpg
+   python3 scripts/pocket_remote_client.py call phone_shell --arguments '{"action":"release"}'
    python3 scripts/pocket_remote_client.py stop
    ```
 
