@@ -127,7 +127,7 @@ jobs:
             timeout 300 ./gradlew --no-daemon :android-platform:connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=dev.pocket.android.NativeAndroidApisTest#unavailableTraversalChildFailsClosed
             adb uninstall dev.pocket.agent || true
             adb uninstall dev.pocket.agent.test || true
-            timeout 300 ./gradlew --no-daemon -PdevEmulatorTest :app:connectedDevelopmentAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=dev.pocket.agent.DevBridgeDeviceTest
+            timeout 300 ./gradlew --no-daemon -PdevEmulatorTest :app:connectedDevelopmentAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=dev.pocket.agent.DevBridgeDeviceTest,dev.pocket.agent.RemoteControlSettingsDeviceTest,dev.pocket.agent.RemoteDisplayPrivacyDeviceTest,dev.pocket.agent.NativeUiDeviceTest#remoteControlOpensFromCurrentWebSettingsWithoutArmingAccess
       - name: Record skipped device validation
         if: inputs.skip_emulator_tests == true
         run: echo "Emulator validation explicitly skipped for this manual APK build." >> "$GITHUB_STEP_SUMMARY"

@@ -472,6 +472,37 @@ export class PocketRuntime {
       }
     });
   }
+  private readonly remoteCalls=new Map<string,AbortController>();
+  remoteToolCall(sessionId:string,requestId:string,name:string,args:any):void {
+    if(!/^[a-f0-9-]{36}$/.test(sessionId)||this.remoteCalls.has(sessionId))throw Error('Remote session unavailable or busy');
+    const owner='remote-mcp:'+sessionId;
+    const allowed=['phone_capabilities','phone_apps','phone_observe','phone_act','phone_open_app','phone_screen','phone_shell'];
+    if(args?.display_target!==undefined&&args.display_target!=='virtual')throw Error('Remote physical display denied');
+    if(name==='phone_shell'&&(!['acquire','release','capture'].includes(args?.action)||
+      Object.keys(args).some(key=>key!=='action'&&(args.action!=='capture'||key!=='max_image_dimension'))))
+      throw Error('Remote shell command denied');
+    const tool=nativeTools(this,owner,allowed).find(item=>item.name===name&&allowed.includes(name));
+    if(!tool)throw Error('Remote tool not available');
+    const controller=new AbortController();
+    this.remoteCalls.set(sessionId,controller);
+    queueMicrotask(async()=>{
+      let result:any;
+      try {
+        result=await tool.execute('remote-'+requestId,args,controller.signal);
+        if(controller.signal.aborted)throw Error('Remote session revoked');
+      } catch {
+        result={isError:true,content:[{type:'text',text:'Remote tool unavailable, cancelled or rejected; verify device state before retrying'}]};
+      } finally {
+        if(this.remoteCalls.get(sessionId)===controller)this.remoteCalls.delete(sessionId);
+        if(controller.signal.aborted)this.releaseScreen(owner);
+      }
+      this.emit({type:'dev_tool_result',requestId,result});
+    });
+  }
+  revokeRemoteSession(sessionId:string):void {
+    this.remoteCalls.get(sessionId)?.abort();
+    this.releaseScreen('remote-mcp:'+sessionId);
+  }
   private autonomousGrant(approved:string[]):string[] {
     const reads=phoneSchemas.filter(s=>s.annotations?.readOnlyHint===true).map(s=>s.name);
     const known=new Set(phoneSchemas.map(s=>s.name));

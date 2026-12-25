@@ -91,8 +91,19 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
     private final java.util.Map<String, PocketWebUi.Reply> webRequests = new java.util.HashMap<>();
     private final java.util.Map<String, JSONArray> webModelProofs = new java.util.HashMap<>();
     private String pendingVoiceInvitation;
+    private boolean blockRemoteDisplay() {
+        android.view.Display display=getDisplay();
+        if(display==null || !AgentDisplayCoordinator.isRemoteDisplay(display.getDisplayId()))return false;
+        // A task moved to a remote display must never render this local-only UI.
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        setContentView(new FrameLayout(this));
+        finish();
+        return true;
+    }
     @Override public void onCreate(Bundle saved) {
-        super.onCreate(saved); store = new StateStore(this);
+        super.onCreate(saved);
+        if(blockRemoteDisplay())return;
+        store = new StateStore(this);
         LinearLayout root = column(); root.setPadding(dp(20), dp(12), dp(20), dp(12));
         root.setBackgroundColor(getColor(R.color.pocket_canvas));
         root.setOnApplyWindowInsetsListener((view,insets)->{
@@ -189,6 +200,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
     }
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        if(blockRemoteDisplay())return;
         setIntent(intent);
         getWindow().getDecorView().post(() -> handleVoiceInvitation(intent));
     }
@@ -212,7 +224,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
         } else requestVoiceConversation();
     }
     @Override protected void onStart() {
-        super.onStart(); AgentService.observe(this); SubscriptionVoiceService.observe(this); state = store.load(); render();
+        super.onStart(); if(store==null||blockRemoteDisplay())return; AgentService.observe(this); SubscriptionVoiceService.observe(this); state = store.load(); render();
         JSONArray events = store.recentEvents();
         for (int i = 0; i < events.length(); i++) {
             JSONObject event = events.optJSONObject(i);
@@ -223,6 +235,15 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
                 status.setText("Voice error · " + event.optString("error")); break;
             }
         }
+    }
+    @Override protected void onResume() {super.onResume();blockRemoteDisplay();}
+    @Override public void onWindowFocusChanged(boolean focused) {
+        super.onWindowFocusChanged(focused);
+        if(focused)blockRemoteDisplay();
+    }
+    @Override public void onConfigurationChanged(android.content.res.Configuration configuration) {
+        super.onConfigurationChanged(configuration);
+        blockRemoteDisplay();
     }
     @Override protected void onStop() { if(groqCapture!=null){groqCapture.close();groqCapture=null;if(pocketUi!=null)pocketUi.event("voice",json("active",false,"message","Recording stopped"));}AgentService.unobserve(this); SubscriptionVoiceService.unobserve(this); super.onStop(); }
     @Override public void onVoiceState(boolean active, String message) {
@@ -298,8 +319,8 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
     @Override protected void onDestroy() {
         if (pocketUi != null) pocketUi.close();
         if (groqCapture != null) groqCapture.close();
-        invalidateAccountOperations();
-        accountFiles.shutdownNow(); historyQueries.shutdownNow(); uiReads.shutdownNow(); store.close(); super.onDestroy();
+        if(store!=null)invalidateAccountOperations();
+        accountFiles.shutdownNow(); historyQueries.shutdownNow(); uiReads.shutdownNow(); if(store!=null)store.close(); super.onDestroy();
     }
     @Override public void onAgentEvent(JSONObject event) {
         if (pocketUi != null) {
@@ -854,7 +875,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
         JSONObject prefs=json("name",getSharedPreferences("pocket-ui",0).getString("name",""),"provider",java.util.List.of("nebius","opencode","codex-account").contains(mode)?mode:"none","model",config.optString("model"),"reasoning",config.optString("reasoningEffort","low"),"preferredReasoning",config.optString("preferredReasoningEffort",config.optString("reasoningEffort","low")),"instructions",currentState.optString("personalInstructions"),"stt",getSharedPreferences("pocket-ui",0).getString("voiceEngine","system"),"wake",WakeWordService.enabled(this),"autonomy",AutonomyStore.enabled(this));
         JSONArray servers=new JSONArray(),stored=credentialsForUi();
         for(int i=0;i<stored.length();i++){JSONObject server=stored.getJSONObject(i);servers.put(json("id",server.optString("id"),"name",server.optString("name"),"url",server.optString("url"),"authMode",server.optString("authMode"),"enabled",server.optBoolean("enabled")));}
-        JSONObject result=json("state",currentState,"preferences",prefs,"connection",webStatus(),"servers",servers,"voiceActive",SubscriptionVoiceService.isActive());
+        JSONObject result=json("state",currentState,"preferences",prefs,"connection",webStatus(),"servers",servers,"voiceActive",SubscriptionVoiceService.isActive(),"developmentTools",BuildConfig.DEVELOPMENT_TOOLS);
         try(AutonomyStore automation=new AutonomyStore(this)){result.put("autonomy",automation.load());result.put("autonomyStatus",automation.status());}
         return result;
     }
@@ -1023,10 +1044,16 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
             case "battery" -> startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
             case "exact-alarms" -> startActivity(new Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,Uri.parse("package:"+getPackageName())));
             case "advanced" -> {showAllSettings=true;settings();}
+            case "remote-control" -> openRemoteControlSettings();
             case "activity-advanced" -> autonomyActivity();
             case "stop-all" -> {AutonomyStore.requestEnabled(this,false,error->runOnUiThread(()->toast("Could not pause automation")));RuntimeHost runtime=RuntimeOwner.peekHost();if(runtime!=null)runtime.dispatch(json("action","stop_all"));if(AgentService.isRunning())startService(new Intent(this,AgentService.class).setAction(AgentService.ACTION_STOP));}
             default -> throw new IllegalArgumentException("Unknown phone action");
         }
+    }
+    private void openRemoteControlSettings() {
+        if(!BuildConfig.DEVELOPMENT_TOOLS)throw new IllegalStateException("Remote control requires the development APK");
+        if(blockRemoteDisplay())return;
+        startActivity(new Intent().setClassName(this,"dev.pocket.agent.DevToolsActivity"));
     }
     private void validateWebConnection(JSONObject draft,PocketWebUi.Reply reply) throws Exception {
         long generation=invalidateAccountOperations();String id="connection-"+System.nanoTime();
@@ -1080,6 +1107,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
             settingsRow(body, "Personal instructions", "Tone, priorities and preferences", () -> phonePage("Personal instructions", page -> { EditText value = field(page, "Instructions for Pocket", state.optString("personalInstructions")); value.setSingleLine(false); value.setMinLines(6); value.setGravity(Gravity.TOP); page.addView(button("Save instructions", () -> { String prompt = value.getText().toString().trim(); if (prompt.length() > 50000) { toast("Instructions must be 50000 characters or fewer"); return; } savePersonalInstructions(prompt,(result,error)->toast(error==null?"Instructions saved":error)); })); }));
             settingsRow(body, "Voice & wake word", "System speech, Groq Whisper, Deepgram & Codex voice", this::voiceSettingsPage);
             activitySection(body, "On your phone"); settingsRow(body, "Phone access", "Permissions, Accessibility & virtual displays", this::phoneAccessPage); settingsRow(body, "Connections", "Remote MCP servers & tool discovery", this::mcpSettings); settingsRow(body, "Background work", "Schedules, approvals and run history", this::autonomyActivity);
+            if(BuildConfig.DEVELOPMENT_TOOLS)settingsRow(body,"Remote Phone Control","Pair a remote agent with your phone",this::openRemoteControlSettings);
             activitySection(body, "Appearance"); Spinner theme = new Spinner(this); String[] labels = {"System", "Warm charcoal", "Soft paper"}; String[] values = {"system", "dark", "light"}; theme.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, labels)); String savedTheme = getSharedPreferences("pocket-ui", 0).getString("theme", "system"); theme.setSelection(java.util.Arrays.asList(values).indexOf(savedTheme)); body.addView(theme); theme.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() { public void onNothingSelected(AdapterView<?> parent) { } public void onItemSelected(AdapterView<?> parent, View view, int position, long id) { if (!values[position].equals(getSharedPreferences("pocket-ui", 0).getString("theme", "system"))) { getSharedPreferences("pocket-ui", 0).edit().putString("theme", values[position]).apply(); recreate(); } } });
             settingsRow(body, "Advanced settings", "All original connection and voice controls", () -> { showAllSettings = true; settings(); });
         });
@@ -1466,8 +1494,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity impl
         endpoint.addTextChangedListener(connectionChanges);
         secret.addTextChangedListener(connectionChanges);
         final int aiEnd = panel.getChildCount();
-        if (BuildConfig.DEVELOPMENT_TOOLS) panel.addView(button("Development MCP and ngrok", () ->
-            startActivity(new Intent().setClassName(this, "dev.pocket.agent.DevToolsActivity"))));
+        if (BuildConfig.DEVELOPMENT_TOOLS) panel.addView(button("Remote Phone Control and local diagnostics", this::openRemoteControlSettings));
         panel.addView(button("Accessibility settings", () -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))));
         panel.addView(button("Enable Shizuku virtual displays", this::enableVirtualDisplays));
         panel.addView(button("Notification access settings", () -> startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))));

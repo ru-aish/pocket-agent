@@ -20,6 +20,15 @@ import static dev.pocket.control.ControlException.Code.*;
 /** Maps each conversation to one independent shell-owned display, with explicit opt-in access to display zero. */
 final class AgentDisplayCoordinator implements AutoCloseable {
     static final int MAX_DISPLAYS=3;
+    private static final Set<Integer> REMOTE_DISPLAYS=java.util.concurrent.ConcurrentHashMap.newKeySet();
+    static boolean isRemoteOwner(String owner){return owner!=null&&owner.startsWith("remote-mcp:");}
+    static boolean isRemoteDisplay(int id){return REMOTE_DISPLAYS.contains(id);}
+    static ComponentName bootstrapActivity(Context context,String owner) {
+        return isRemoteOwner(owner)
+            ? new ComponentName(context.getPackageName(),"dev.pocket.agent.RemoteDisplayActivity")
+            : new ComponentName(context,MainActivity.class);
+    }
+
     // The privileged UserService can outlive a Node isolate or even its RuntimeHost.
     // All NativeTools instances in this process must share its lease ownership.
     private static AgentDisplayCoordinator shared;
@@ -102,16 +111,22 @@ final class AgentDisplayCoordinator implements AutoCloseable {
             throw new ControlException(NOT_READY,"Virtual display backend supplied invalid or duplicate display ID");
         // A failed bootstrap must still have a named owner for later cleanup.
         leases.provision(owner,id,generation);
+        boolean remote=isRemoteOwner(owner);
+        if(remote)REMOTE_DISPLAYS.add(id);
         try {
-            active.launch(id,new ComponentName(context,MainActivity.class).flattenToString());
+            // Do not bootstrap a remote display into Pocket Agent's private chat UI.
+            ComponentName activity=bootstrapActivity(context,owner);
+            active.launch(id,activity.flattenToString());
             leases.activate(owner,id);
         } catch(ControlException error) {
             if(!leases.release(owner,generation,active::removeDisplay))
                 throw new ControlException(RESULT_UNKNOWN,"Display bootstrap failed; native cleanup unconfirmed and lease retained");
+            if(remote)REMOTE_DISPLAYS.remove(id);
             throw error;
         } catch(RuntimeException error) {
             if(!leases.release(owner,generation,active::removeDisplay))
                 throw new ControlException(RESULT_UNKNOWN,"Display bootstrap failed; native cleanup unconfirmed and lease retained");
+            if(remote)REMOTE_DISPLAYS.remove(id);
             throw new ControlException(NOT_READY,"Virtual display backend failed while launching Pocket Agent");
         }
         return Json.obj("status","acquired","display_id",id,"owner",owner);
@@ -239,6 +254,7 @@ final class AgentDisplayCoordinator implements AutoCloseable {
                 stillOurs=id.equals(leases.get(owner))&&leases.ownedBy(owner,generation);
                 if(removed&&stillOurs) {
                     leases.release(owner,generation,ignored->true);
+                    if(isRemoteOwner(owner))REMOTE_DISPLAYS.remove(id);
                     retiring.remove(owner);
                 }
                 if(retiring.isEmpty())retryAttempt=0;
@@ -296,7 +312,7 @@ final class AgentDisplayCoordinator implements AutoCloseable {
 
     private synchronized void invalidate() {
         // Binder death confirms that the old UserService no longer owns displays.
-        for(int id:leases.ids())new AccessibilityProxyBackend(context,id).release();
+        for(int id:leases.ids()){new AccessibilityProxyBackend(context,id).release();REMOTE_DISPLAYS.remove(id);}
         leases.clear();
         activeShellSessions=0;
         retiring.clear();
