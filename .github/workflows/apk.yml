@@ -136,7 +136,22 @@ jobs:
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
           script: |
             set -e
-            timeout 300 ./gradlew --no-daemon -PdevEmulatorTest :app:connectedDevelopmentAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=dev.pocket.agent.DevBridgeDeviceTest,dev.pocket.agent.RemoteControlSettingsDeviceTest,dev.pocket.agent.RemoteDisplayPrivacyDeviceTest,dev.pocket.agent.NativeUiDeviceTest#remoteControlOpensFromCurrentWebSettingsWithoutArmingAccess
+            mkdir -p emulator-diagnostics
+            serial="$(adb get-serialno)"
+            test "$(adb -s "$serial" shell getprop ro.kernel.qemu | tr -d '\r')" = 1
+            adb -s "$serial" uninstall dev.pocket.agent.test || true
+            adb -s "$serial" uninstall dev.pocket.agent || true
+            adb -s "$serial" install -r app/build/outputs/apk/development/app-x86_64-development.apk
+            adb -s "$serial" install -r -t app/build/outputs/apk/androidTest/development/*.apk
+            # Invoke the installed signed test APK directly. The Gradle UTP class filter
+            # silently selected only the first comma-separated class in this project.
+            timeout 300 adb -s "$serial" shell am instrument -w -r -e class 'dev.pocket.agent.DevBridgeDeviceTest,dev.pocket.agent.RemoteControlSettingsDeviceTest,dev.pocket.agent.RemoteDisplayPrivacyDeviceTest,dev.pocket.agent.NativeUiDeviceTest#remoteControlOpensFromCurrentWebSettingsWithoutArmingAccess' dev.pocket.agent.test/androidx.test.runner.AndroidJUnitRunner > emulator-diagnostics/remote-control-instrumentation.txt
+            cat emulator-diagnostics/remote-control-instrumentation.txt
+            for cls in DevBridgeDeviceTest RemoteControlSettingsDeviceTest RemoteDisplayPrivacyDeviceTest NativeUiDeviceTest; do
+              grep -F "INSTRUMENTATION_STATUS: class=dev.pocket.agent.$cls" emulator-diagnostics/remote-control-instrumentation.txt >/dev/null
+            done
+            grep -Eq 'OK \([1-9][0-9]* tests?\)' emulator-diagnostics/remote-control-instrumentation.txt
+            ! grep -F 'FAILURES!!!' emulator-diagnostics/remote-control-instrumentation.txt
       - name: Record skipped device validation
         if: inputs.skip_emulator_tests == true
         run: echo "Emulator validation explicitly skipped for this manual APK build." >> "$GITHUB_STEP_SUMMARY"
