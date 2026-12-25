@@ -28,7 +28,7 @@ personal content on its private display.
    separately enable **Allow remote app interaction** before toggling **Enable
    remote access** and approving the prompt. Otherwise it offers app-list and
    private display observation only (a newly acquired display may be empty).
-5. Once online, copy the HTTPS MCP endpoint and use **Copy remote MCP bearer**
+5. Once online, tap **Copy remote MCP URL** for the HTTPS endpoint and use **Copy remote MCP bearer**
    in the trusted client's connection setup. That random bearer is **not** the
    ngrok authtoken. Never paste either secret into chat, source control, URLs,
    screenshots or logs. The token and assigned domain persist across toggles;

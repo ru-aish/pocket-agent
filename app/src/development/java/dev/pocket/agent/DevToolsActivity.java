@@ -21,7 +21,7 @@ public final class DevToolsActivity extends Activity {
     private EditText ngrok, domain;
     private DevSecrets secrets;
     private Switch remote,control;
-    private Button saveToken,forgetToken,saveDomain,startLocal,rotateBearer;
+    private Button saveToken,forgetToken,saveDomain,startLocal,rotateBearer,copyUrl;
     private boolean updating;
     private final Runnable updateStatus=new Runnable(){
         @Override public void run(){refresh();status.postDelayed(this,500);}
@@ -40,7 +40,7 @@ public final class DevToolsActivity extends Activity {
         TextView warning=new TextView(this);
         warning.setText("Remote access is OFF by default. While enabled, an authenticated remote agent can view its private virtual display and, if allowed, interact with apps. A private display may still show personal data. Remote access cannot bypass your phone lock; unrestricted shell and chat history are not exposed remotely. Stop access at any time here or from the persistent notification.");
         warning.setPadding(0,16,0,16);panel.addView(warning);
-        status=new TextView(this);panel.addView(status);
+        status=new TextView(this);status.setTextIsSelectable(true);panel.addView(status);
         ngrok=new EditText(this);ngrok.setHint("ngrok authtoken (stored encrypted)");
         ngrok.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);
         ngrok.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
@@ -93,6 +93,12 @@ public final class DevToolsActivity extends Activity {
                 .setPositiveButton("Enable",(dialog,which)->{
                     if(requireStopped())start(DevBridgeService.START_PUBLIC,allowControl);
                 }).show();
+        });
+        copyUrl=add(panel,"Copy remote MCP URL",()->{
+            String url=DevBridgeService.status().optString("publicUrl");
+            if(!url.startsWith("https://")||!url.endsWith("/mcp")){message("Remote access is not online yet");return;}
+            getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("Pocket Agent MCP URL",url));
+            message("MCP URL copied");
         });
         add(panel,"Copy remote MCP bearer",()->{
             try {
@@ -157,6 +163,7 @@ public final class DevToolsActivity extends Activity {
         control.setEnabled(idle);
         ngrok.setEnabled(idle);domain.setEnabled(idle);
         saveToken.setEnabled(idle);forgetToken.setEnabled(idle);saveDomain.setEnabled(idle);startLocal.setEnabled(idle);rotateBearer.setEnabled(idle);
+        copyUrl.setEnabled(stage.equals("online")&&!info.optString("publicUrl").isEmpty());
         updating=false;
         String configured=secrets.domain();
         try {status.setText("Status: "+stage+" · "+mode+"\nRemote client: "+(info.optBoolean("connected")?"connected":"not connected")+" · "+info.optInt("callsInFlight")+" active request(s)"+" · "+info.optInt("inFlight")+" active calls"+
